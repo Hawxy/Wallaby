@@ -17,8 +17,7 @@ documents to pluggable **destinations** (sinks) with at-least-once delivery. It 
 the publication and replication slot from your model, supports **versioned backfill** (initial
 snapshots and shape-change reindexes), and is **cluster-safe** via leader election.
 
-Requires Postgres 15+ and .NET 10+. On .NET 10 the packages use Npgsql 10 (and EF Core 10 for the
-EF Core provider); on .NET 11 they use Npgsql 11 and EF Core 11.
+Requires Postgres 15+ and .NET 10+.
 
 📖 **Full documentation: [wallabycdc.net](https://wallabycdc.net/)**
 
