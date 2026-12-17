@@ -120,6 +120,7 @@ public sealed class MeilisearchSink : ISink, ISinkInitializer, ISinkPurger
             // every document by the sink, so neither needs to come from the transform.
             required.Remove("*");
             required.Remove(options.PrimaryKey);
+            required.ExceptWith(config.OptionalAttributes);
 
             if (required.Count > 0)
             {

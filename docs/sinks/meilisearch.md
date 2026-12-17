@@ -185,6 +185,23 @@ document that has a mismatched configuration.
 
 Set `ValidateConfiguredAttributes = false` to opt out and let Meilisearch accept whatever the transform emits.
 
+#### Optional attributes
+
+When several mappings write different document shapes to one index, an attribute may only exist on some
+of them. List those as optional and the rest stay required:
+
+```csharp
+m.ConfigureIndex("search", s =>
+{
+    s.SearchableAttributes = ["title", "description"];
+    s.FilterableAttributes = ["tenantId", "type", "riskOwner", "dueDate"];
+})
+.OptionalAttributes("riskOwner", "dueDate");
+```
+
+Names match the configured attribute exactly, so a dotted attribute is listed by its full name
+(`author.name`).
+
 ::: tip
 Per-tenant indexes from [`ScopedDestination`](/providers/entity-framework-core/multi-tenancy) are not supported at the moment. 
 They're auto-created on first write with the sink's `PrimaryKey` and use Meilisearch defaults.
