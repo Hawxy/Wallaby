@@ -51,7 +51,7 @@ public class StateSchemaMigrationTests(PostgresFixture pg)
         await EnsureAsync(db);
 
         (await ScalarAsync(db, "SELECT count(*) FROM pg_tables WHERE schemaname = 'wallaby'"))
-            .ShouldBe(6); // 5 state tables + schema_version
+            .ShouldBe(7); // 6 state tables + schema_version
         (await ScalarAsync(db, "SELECT max(version) FROM wallaby.schema_version"))
             .ShouldBe(StateSchemaMigrations.CurrentVersion);
         await using var applied = db.CreateCommand("SELECT applied_by FROM wallaby.schema_version");
@@ -151,6 +151,6 @@ public class StateSchemaMigrationTests(PostgresFixture pg)
         // One ledger row per step regardless of how many entrants raced.
         (await ScalarAsync(db, "SELECT count(*) FROM wallaby.schema_version"))
             .ShouldBe(StateSchemaMigrations.Steps.Count);
-        (await ScalarAsync(db, "SELECT count(*) FROM pg_tables WHERE schemaname = 'wallaby'")).ShouldBe(6);
+        (await ScalarAsync(db, "SELECT count(*) FROM pg_tables WHERE schemaname = 'wallaby'")).ShouldBe(7);
     }
 }

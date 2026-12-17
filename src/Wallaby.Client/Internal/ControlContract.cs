@@ -19,12 +19,17 @@ internal static class ControlContract
 
     /// <summary>
     /// The wallaby state-schema version this build was compiled against. The host's migration list
-    /// aliases it (<c>StateSchemaMigrations.CurrentVersion</c>), and the client requires it for every
-    /// state-changing operation except resume; resume stays version-tolerant so an old installation
-    /// can always be unsuspended. Version 5 is the oldest schema any deployment carries, so nothing
-    /// branches on (or gates against) anything older.
+    /// aliases it (<c>StateSchemaMigrations.CurrentVersion</c>). Version 5 is the oldest schema any
+    /// deployment carries, so nothing branches on (or gates against) anything older.
     /// </summary>
-    public const int SchemaVersion = 10;
+    public const int SchemaVersion = 11;
+
+    /// <summary>
+    /// The oldest schema the client's state-changing operations work against (every one except resume,
+    /// which stays version-tolerant so an old installation can always be unsuspended). Lower than
+    /// <see cref="SchemaVersion"/> when the newer steps add nothing the client reads or writes.
+    /// </summary>
+    public const int ClientSchemaVersion = 10;
 
     /// <summary>Schema version that added the <c>control</c> publication-widening columns.</summary>
     public const int WideningSchemaVersion = 6;

@@ -7,7 +7,11 @@ namespace Wallaby.Internal.Backfill;
 /// destinations are computed per record and cannot be enumerated, so it is marked and skipped with a
 /// warning instead of purged.
 /// </summary>
-internal sealed record SinkPurgeTarget(string SinkName, string? Destination, bool Scoped);
+internal sealed record SinkPurgeTarget(string SinkName, string? Destination, bool Scoped)
+{
+    /// <summary>The target's identity as persisted in backfill state.</summary>
+    public string Key => Scoped ? $"{SinkName}/@scoped" : Destination is null ? SinkName : $"{SinkName}/{Destination}";
+}
 
 /// <summary>
 /// A mapped table as the backfill scheduler sees it: the composite of its mappings' declared backfill
@@ -18,4 +22,8 @@ internal sealed record BackfillTable(
     CapturedTable Table,
     string? TransformVersion,
     bool PurgeOnVersionChange,
-    IReadOnlyList<SinkPurgeTarget> PurgeTargets);
+    IReadOnlyList<SinkPurgeTarget> PurgeTargets)
+{
+    /// <summary>The distinct keys of <see cref="PurgeTargets"/>.</summary>
+    public IReadOnlyList<string> TargetKeys { get; } = [.. PurgeTargets.Select(t => t.Key).Distinct(StringComparer.Ordinal)];
+}

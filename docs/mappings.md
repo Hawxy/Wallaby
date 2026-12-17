@@ -101,7 +101,8 @@ default destination, and a [`ScopedDestination`](#per-row-scoping) can only be u
 entity's single mapping on that sink.
 
 The mappings share the table's [backfill](/backfill): a version change on any one of them re-snapshots
-the table and re-delivers to all of them.
+the table and re-delivers to all of them. Adding a mapping to an already-backfilled table
+[backfills it again](/backfill#new-destinations) to fill the new destination.
 
 ## Internals
 

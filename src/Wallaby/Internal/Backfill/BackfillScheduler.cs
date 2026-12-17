@@ -145,20 +145,48 @@ internal sealed class BackfillScheduler(
             states[row.TableQualifiedName] = row;
         }
 
+        var recorded = await store.ListTargetsAsync(ct);
+
+        // Decide every table before anything runs: a purge empties destinations other tables may
+        // share, so those tables have to be known (and queued) before the first purge.
+        var plans = new Dictionary<string, BackfillDecision>(StringComparer.Ordinal);
         foreach (var table in tables)
         {
             var qualifiedName = table.Table.QualifiedName;
             var state = states.GetValueOrDefault(qualifiedName);
-            var decision = Decide(state, table.TransformVersion, table.PurgeOnVersionChange, options);
+            var recordedTargets = recorded.GetValueOrDefault(qualifiedName);
+            var decision = Decide(
+                state, table.TransformVersion, table.PurgeOnVersionChange, options, table.TargetKeys, recordedTargets);
             if (decision.Action == BackfillAction.Skip)
             {
+                if (state?.Status == BackfillStatus.Completed && NeedsTargetSync(table.TargetKeys, recordedTargets))
+                {
+                    // A table completed before destinations were recorded adopts its current set, and
+                    // a destination no mapping delivers to any more is forgotten.
+                    await store.SetTargetsAsync(qualifiedName, table.TargetKeys, ct);
+                }
                 continue;
             }
-            if (state?.NextAttemptAt is { } notBefore && notBefore > DateTimeOffset.UtcNow)
+            if (InBackoff(state, out var notBefore))
             {
                 // In failure backoff; due again when it expires (a manual request during the window
                 // is served then, not immediately).
                 TrackRetry(notBefore);
+                continue;
+            }
+            plans[qualifiedName] = decision;
+        }
+
+        foreach (var failed in await PurgeAsync(plans, states, TrackRetry, ct))
+        {
+            plans.Remove(failed);
+        }
+
+        foreach (var table in tables)
+        {
+            var qualifiedName = table.Table.QualifiedName;
+            if (!plans.TryGetValue(qualifiedName, out var decision))
+            {
                 continue;
             }
 
@@ -166,23 +194,15 @@ internal sealed class BackfillScheduler(
             {
                 if (decision.Action == BackfillAction.Fresh)
                 {
-                    if (decision.Purge)
-                    {
-                        // Purging before the snapshot read converges: the snapshot re-upserts every row that
-                        // exists at read time, and live changes win over snapshot rows within each chunk
-                        // window. Runs before the InProgress save so a crash in between re-detects the
-                        // request and re-purges (idempotent); the save clears the durable flag, so a
-                        // resumed backfill never purges away its own delivered chunks.
-                        await purger.PurgeAsync(table, ct);
-                    }
-
-                    // Reset the cursor so the coordinator starts from the beginning.
+                    // Reset the cursor so the coordinator starts from the beginning. The save clears a
+                    // durable purge mark, so a resumed backfill never purges away its own delivered chunks.
                     await store.SaveAsync(
                         new BackfillState(
                             qualifiedName, BackfillStatus.InProgress, table.TransformVersion, 0,
                             DateTimeOffset.UtcNow)
                         {
                             EstimatedRows = estimator is null ? null : await estimator.EstimateAsync(table.Table, ct),
+                            RunTargets = table.TargetKeys,
                         },
                         ct);
                 }
@@ -190,6 +210,7 @@ internal sealed class BackfillScheduler(
                 logger.BackfillScheduled(decision.Action, qualifiedName, table.TransformVersion);
                 await coordinator.BackfillTableAsync(table.Table, ct);
                 await store.ClearFailureAsync(qualifiedName, ct);
+                await store.SetTargetsAsync(qualifiedName, table.TargetKeys, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -197,21 +218,119 @@ internal sealed class BackfillScheduler(
             }
             catch (Exception ex)
             {
-                // Left to escape, one failing table would fault the whole leader session and stall CDC
-                // for every table; instead it backs off alone and the pass moves on.
-                var error = $"{ex.GetType().Name}: {ex.Message}";
-                var attempt = (state?.Attempts ?? 0) + 1;
-                logger.BackfillTableFailed(qualifiedName, attempt, ex);
-                status?.RecordBackfillTableFailure(error, attempt);
-                TrackRetry(await store.FailAsync(qualifiedName, error, ct));
+                TrackRetry(await FailAsync(qualifiedName, states.GetValueOrDefault(qualifiedName), ex, ct));
             }
         }
         return nextRetryAt;
     }
 
-    /// <summary>Pure decision used by the scheduler (separated for testability).</summary>
+    /// <summary>
+    /// Serve the pass's purges before any backfill runs. Every other table delivering to a destination
+    /// about to be emptied is queued for a fresh backfill first, so a crash after the purge cannot lose
+    /// its documents; each destination is then purged once. Purging before the snapshot read converges:
+    /// the snapshot re-upserts every row that exists at read time, and live changes win over snapshot
+    /// rows within each chunk window. A crash before a table's fresh-run save re-detects the purge and
+    /// repeats it (idempotent). Returns the tables whose purge failed, which do not run this pass.
+    /// </summary>
+    private async Task<List<string>> PurgeAsync(
+        Dictionary<string, BackfillDecision> plans, Dictionary<string, BackfillState> states,
+        Action<DateTimeOffset> trackRetry, CancellationToken ct)
+    {
+        var failed = new List<string>();
+        var purging = tables
+            .Where(t => plans.TryGetValue(t.Table.QualifiedName, out var d) && d is { Action: BackfillAction.Fresh, Purge: true })
+            .ToList();
+        if (purging.Count == 0)
+        {
+            return failed;
+        }
+
+        var destinations = purging
+            .SelectMany(t => t.PurgeTargets).Where(purger.CanPurge).Select(t => t.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var table in tables)
+        {
+            var qualifiedName = table.Table.QualifiedName;
+            if (purging.Contains(table) || !table.PurgeTargets.Any(t => purger.CanPurge(t) && destinations.Contains(t.Key)))
+            {
+                continue;
+            }
+            if (plans.TryGetValue(qualifiedName, out var planned) && planned.Action == BackfillAction.Fresh)
+            {
+                continue; // already starting from the beginning, after the purge
+            }
+
+            // Requested even when cancelled or mid-run: its documents are about to be removed.
+            await store.RequestAsync(qualifiedName, purge: false, ct);
+            logger.BackfillRequestedForSharedPurge(qualifiedName);
+            if (InBackoff(states.GetValueOrDefault(qualifiedName), out var notBefore))
+            {
+                trackRetry(notBefore);
+                plans.Remove(qualifiedName);
+            }
+            else
+            {
+                plans[qualifiedName] = new BackfillDecision(BackfillAction.Fresh, Purge: false);
+            }
+        }
+
+        var purged = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var table in purging)
+        {
+            var qualifiedName = table.Table.QualifiedName;
+            try
+            {
+                await purger.PurgeAsync(table, ct, purged);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failed.Add(qualifiedName);
+                trackRetry(await FailAsync(qualifiedName, states.GetValueOrDefault(qualifiedName), ex, ct));
+            }
+        }
+        return failed;
+    }
+
+    // Left to escape, one failing table would fault the whole leader session and stall CDC for every
+    // table; instead it backs off alone and the pass moves on.
+    private async Task<DateTimeOffset> FailAsync(
+        string qualifiedName, BackfillState? state, Exception ex, CancellationToken ct)
+    {
+        var error = $"{ex.GetType().Name}: {ex.Message}";
+        var attempt = (state?.Attempts ?? 0) + 1;
+        logger.BackfillTableFailed(qualifiedName, attempt, ex);
+        status?.RecordBackfillTableFailure(error, attempt);
+        return await store.FailAsync(qualifiedName, error, ct);
+    }
+
+    private static bool InBackoff(BackfillState? state, out DateTimeOffset notBefore)
+    {
+        notBefore = state?.NextAttemptAt ?? default;
+        return state?.NextAttemptAt is not null && notBefore > DateTimeOffset.UtcNow;
+    }
+
+    private static bool Covers(IReadOnlyCollection<string> have, IReadOnlyCollection<string> need)
+        => need.All(have.Contains);
+
+    // Nothing recorded yet, or the current set dropped a destination. A current set with a destination
+    // the record lacks is left alone: that is a pending backfill, not something to record as done.
+    private static bool NeedsTargetSync(IReadOnlyList<string> current, IReadOnlySet<string>? recordedTargets)
+        => recordedTargets is null
+            ? current.Count > 0
+            : Covers(recordedTargets, current) && recordedTargets.Count != current.Count;
+
+    /// <summary>
+    /// Pure decision used by the scheduler (separated for testability). <paramref name="currentTargets"/>
+    /// are the destinations the table's mappings deliver to now and <paramref name="recordedTargets"/>
+    /// the ones its last completed backfill reached; with no current set the destinations play no part.
+    /// </summary>
     public static BackfillDecision Decide(
-        BackfillState? state, string? declaredVersion, bool purgeOnVersionChange, BackfillSchedulerOptions options)
+        BackfillState? state, string? declaredVersion, bool purgeOnVersionChange, BackfillSchedulerOptions options,
+        IReadOnlyList<string>? currentTargets = null, IReadOnlySet<string>? recordedTargets = null)
     {
         if (state is null)
         {
@@ -221,6 +340,9 @@ internal sealed class BackfillScheduler(
         return state.Status switch
         {
             BackfillStatus.Requested => new(BackfillAction.Fresh, state.Purge),
+            // A destination added mid-run missed the chunks already delivered, so the run starts over.
+            BackfillStatus.InProgress when currentTargets is not null && state.RunTargets is { } run && !Covers(run, currentTargets)
+                => new(BackfillAction.Fresh, Purge: false),
             // Re-purging mid-run would delete the chunks the run already delivered.
             BackfillStatus.InProgress => new(BackfillAction.Resume, Purge: false),
             // A cancelled table stays skipped (even on a version change) until a new request marks it
@@ -230,6 +352,11 @@ internal sealed class BackfillScheduler(
             // it), so the purge intent comes from the mappings' opt-in.
             BackfillStatus.Completed when options.AutoBackfillOnVersionChange && state.TransformVersion != declaredVersion
                 => new(BackfillAction.Fresh, state.Purge || purgeOnVersionChange),
+            // A destination no completed backfill has reached is empty, so nothing is purged for it.
+            // With nothing recorded the table predates the record and adopts its current set instead.
+            BackfillStatus.Completed when options.AutoBackfillOnVersionChange && currentTargets is not null
+                && recordedTargets is { Count: > 0 } && !Covers(recordedTargets, currentTargets)
+                => new(BackfillAction.Fresh, Purge: false),
             _ => new(BackfillAction.Skip, Purge: false),
         };
     }
@@ -239,6 +366,9 @@ internal static partial class BackfillSchedulerLog
 {
     [LoggerMessage(Level = LogLevel.Information, Message = "Backfill {Action} for {Table} (version {Version}).")]
     internal static partial void BackfillScheduled(this ILogger logger, BackfillAction action, string table, string? version);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Backfill requested for {Table}: it shares a sink destination that is about to be purged for another table's backfill.")]
+    internal static partial void BackfillRequestedForSharedPurge(this ILogger logger, string table);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "{Count} manual backfill request(s) observed; running a scheduler pass.")]
     internal static partial void BackfillRequestsObserved(this ILogger logger, int count);

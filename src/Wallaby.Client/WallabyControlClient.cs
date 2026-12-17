@@ -160,7 +160,7 @@ public sealed class WallabyControlClient : IAsyncDisposable
 
     private async Task<int> GetSchemaVersionAsync(CancellationToken ct)
     {
-        if (_schemaVersion < ControlContract.SchemaVersion)
+        if (_schemaVersion < ControlContract.ClientSchemaVersion)
         {
             _schemaVersion = await ControlOperations.GetSchemaVersionAsync(_dataSource, ct);
         }
@@ -174,17 +174,17 @@ public sealed class WallabyControlClient : IAsyncDisposable
     private async Task RequireCurrentSchemaAsync(CancellationToken ct)
     {
         var version = await GetSchemaVersionAsync(ct);
-        if (version >= ControlContract.SchemaVersion)
+        if (version >= ControlContract.ClientSchemaVersion)
         {
             return;
         }
 
-        throw new WallabySchemaVersionException(version, ControlContract.SchemaVersion, version == 0
+        throw new WallabySchemaVersionException(version, ControlContract.ClientSchemaVersion, version == 0
             ? "This database has no wallaby.schema_version ledger: no Wallaby host recent enough for " +
               "remote control has run against it. Deploy a Wallaby host first — it creates and migrates " +
               "the wallaby schema at startup."
             : $"This database's wallaby schema is at version {version}; this operation requires version " +
-              $"{ControlContract.SchemaVersion} or newer. Deploy a newer Wallaby host first — it migrates " +
+              $"{ControlContract.ClientSchemaVersion} or newer. Deploy a newer Wallaby host first — it migrates " +
               "the schema at startup.");
     }
 

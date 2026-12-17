@@ -12,7 +12,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at FROM wallaby.backfill_state WHERE table_qualified = @t",
+            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets FROM wallaby.backfill_state WHERE table_qualified = @t",
             connection);
         cmd.Parameters.AddWithValue("t", tableQualifiedName);
 
@@ -25,7 +25,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at FROM wallaby.backfill_state",
+            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets FROM wallaby.backfill_state",
             connection);
 
         var results = new List<BackfillState>();
@@ -45,8 +45,8 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         // fresh progress ledger (estimate and start time).
         await using var cmd = new NpgsqlCommand(
             """
-            INSERT INTO wallaby.backfill_state (table_qualified, status, transform_version, cursor_json, rows_copied, purge, updated_at, estimated_rows, started_at)
-            VALUES (@t, @s, @v, @c::jsonb, @r, @p, now(), @e, now())
+            INSERT INTO wallaby.backfill_state (table_qualified, status, transform_version, cursor_json, rows_copied, purge, updated_at, estimated_rows, started_at, run_targets)
+            VALUES (@t, @s, @v, @c::jsonb, @r, @p, now(), @e, now(), @rt)
             ON CONFLICT (table_qualified) DO UPDATE
                 SET status = EXCLUDED.status,
                     transform_version = EXCLUDED.transform_version,
@@ -58,7 +58,8 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
                     next_attempt_at = now(),
                     last_error = NULL,
                     estimated_rows = EXCLUDED.estimated_rows,
-                    started_at = EXCLUDED.started_at
+                    started_at = EXCLUDED.started_at,
+                    run_targets = EXCLUDED.run_targets
             """,
             connection);
         cmd.Parameters.AddWithValue("t", state.TableQualifiedName);
@@ -68,6 +69,10 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         cmd.Parameters.AddWithValue("r", state.RowsCopied);
         cmd.Parameters.AddWithValue("p", state.Purge);
         cmd.Parameters.AddWithValue("e", (object?)state.EstimatedRows ?? DBNull.Value);
+        cmd.Parameters.Add(new NpgsqlParameter<string[]?>("rt", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text)
+        {
+            TypedValue = state.RunTargets?.ToArray(),
+        });
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -168,6 +173,47 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
             ct);
     }
 
+    public async Task<IReadOnlyDictionary<string, IReadOnlySet<string>>> ListTargetsAsync(CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            "SELECT table_qualified, target FROM wallaby.backfill_targets", connection);
+
+        var results = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var table = reader.GetString(0);
+            if (!results.TryGetValue(table, out var targets))
+            {
+                results[table] = targets = new HashSet<string>(StringComparer.Ordinal);
+            }
+            ((HashSet<string>)targets).Add(reader.GetString(1));
+        }
+        return results;
+    }
+
+    public async Task SetTargetsAsync(
+        string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct)
+    {
+        // One statement, so the recorded set is never observed half-replaced.
+        await using var cmd = dataSource.CreateCommand(
+            """
+            WITH removed AS (
+                DELETE FROM wallaby.backfill_targets
+                WHERE table_qualified = @t AND target <> ALL(@targets))
+            INSERT INTO wallaby.backfill_targets (table_qualified, target)
+            SELECT @t, unnest(@targets)
+            ON CONFLICT (table_qualified, target) DO NOTHING
+            """);
+        cmd.Parameters.AddWithValue("t", tableQualifiedName);
+        cmd.Parameters.Add(new NpgsqlParameter<string[]>("targets", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text)
+        {
+            TypedValue = [.. targets],
+        });
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public INotifySubscription Subscribe()
         => new PostgresChannelSubscription(dataSource, WallabySchema.BackfillNotifyChannel);
 
@@ -194,6 +240,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
             CursorJson = cursorJson,
             EstimatedRows = estimatedRows,
             StartedAt = startedAt,
+            RunTargets = reader.IsDBNull(columnOffset + 11) ? null : reader.GetFieldValue<string[]>(columnOffset + 11),
         };
     }
 }

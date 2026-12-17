@@ -66,6 +66,15 @@ internal interface IBackfillStateStore
     Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct);
 
     /// <summary>
+    /// Per table, the sink destinations its last completed backfill delivered to. A table with no
+    /// entry has none recorded.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, IReadOnlySet<string>>> ListTargetsAsync(CancellationToken ct);
+
+    /// <summary>Replace the destinations recorded for a table with <paramref name="targets"/>.</summary>
+    Task SetTargetsAsync(string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct);
+
+    /// <summary>
     /// Open a subscription the scheduler waits on between passes, so it wakes the moment a backfill is
     /// requested (via LISTEN/NOTIFY) instead of waiting out the poll interval.
     /// </summary>

@@ -209,8 +209,21 @@ internal static class StateSchemaMigrations
         ALTER TABLE wallaby.backfill_state ADD COLUMN IF NOT EXISTS started_at timestamptz;
         """;
 
+    /// <summary>
+    /// Backfill bookkeeping per sink destination: the destinations each table's last completed backfill
+    /// delivered to, and the destinations the current run started with.
+    /// </summary>
+    private const string BackfillTargets = """
+        CREATE TABLE IF NOT EXISTS wallaby.backfill_targets (
+            table_qualified text NOT NULL,
+            target text NOT NULL,
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (table_qualified, target));
+        ALTER TABLE wallaby.backfill_state ADD COLUMN IF NOT EXISTS run_targets text[];
+        """;
+
     public static readonly IReadOnlyList<(int Version, string Ddl)> Steps =
         [(1, Baseline), (2, FanoutRetryState), (3, ControlAssertionHeartbeat), (4, ControlResumePurgeFlag),
          (5, RegistryPublicationOwnership), (6, ControlPublicationWidening), (7, BackfillRetryState),
-         (8, CheckpointIntoRegistry), (9, FanoutTraceparent), (10, BackfillProgress)];
+         (8, CheckpointIntoRegistry), (9, FanoutTraceparent), (10, BackfillProgress), (11, BackfillTargets)];
 }
