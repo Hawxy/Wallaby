@@ -66,12 +66,9 @@ internal interface IBackfillStateStore
     Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct);
 
     /// <summary>
-    /// Per table, the sink destinations its last completed backfill delivered to. A table with no
-    /// entry has none recorded.
+    /// Record <paramref name="targets"/> as the destinations the table's last completed backfill
+    /// delivered to. The table's state row must exist.
     /// </summary>
-    Task<IReadOnlyDictionary<string, IReadOnlySet<string>>> ListTargetsAsync(CancellationToken ct);
-
-    /// <summary>Replace the destinations recorded for a table with <paramref name="targets"/>.</summary>
     Task SetTargetsAsync(string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct);
 
     /// <summary>

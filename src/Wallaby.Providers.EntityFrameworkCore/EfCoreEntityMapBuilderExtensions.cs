@@ -205,12 +205,7 @@ public static class EfCoreEntityMapBuilderExtensions
         var names = new string[properties.Length];
         for (var i = 0; i < properties.Length; i++)
         {
-            var body = properties[i].Body;
-            while (body is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } unary)
-            {
-                body = unary.Operand;
-            }
-
+            var body = KeyExpression.Unconvert(properties[i].Body);
             if (body is not MemberExpression { Member: PropertyInfo info, Expression: ParameterExpression })
             {
                 throw new WallabyConfigurationException(

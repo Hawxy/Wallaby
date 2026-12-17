@@ -189,21 +189,7 @@ internal sealed class KeysetPager
         var sql = cursor is null ? _firstPageSql : _nextPageSql;
 
         await using var cmd = new NpgsqlCommand(sql, connection);
-        if (_filter is not null)
-        {
-            for (var i = 0; i < _filter.Parameters.Count; i++)
-            {
-                cmd.Parameters.AddWithValue($"f{i}", _filter.Parameters[i] ?? DBNull.Value);
-            }
-        }
-        if (cursor is not null)
-        {
-            for (var i = 0; i < cursor.Length; i++)
-            {
-                cmd.Parameters.AddWithValue($"p{i}", cursor[i] ?? DBNull.Value);
-            }
-        }
-        cmd.Parameters.AddWithValue("limit", limit);
+        BindPage(cmd, _filter, cursor, limit);
 
         var rows = new List<RawChange>(limit);
         RawColumn[]? lastRow = null;
@@ -256,6 +242,26 @@ internal sealed class KeysetPager
             }
         }
         return new BackfillChunk(rows, lastKey, hasMore);
+    }
+
+    /// <summary>Binds a page query's filter (<c>@f0..</c>), cursor (<c>@p0..</c>) and <c>@limit</c> parameters.</summary>
+    internal static void BindPage(NpgsqlCommand cmd, KeysetFilter? filter, object?[]? cursor, int limit)
+    {
+        if (filter is not null)
+        {
+            for (var i = 0; i < filter.Parameters.Count; i++)
+            {
+                cmd.Parameters.AddWithValue($"f{i}", filter.Parameters[i] ?? DBNull.Value);
+            }
+        }
+        if (cursor is not null)
+        {
+            for (var i = 0; i < cursor.Length; i++)
+            {
+                cmd.Parameters.AddWithValue($"p{i}", cursor[i] ?? DBNull.Value);
+            }
+        }
+        cmd.Parameters.AddWithValue("limit", limit);
     }
 
     private string BuildKeysetPredicate()

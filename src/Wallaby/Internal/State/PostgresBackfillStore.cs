@@ -12,7 +12,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets FROM wallaby.backfill_state WHERE table_qualified = @t",
+            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets FROM wallaby.backfill_state WHERE table_qualified = @t",
             connection);
         cmd.Parameters.AddWithValue("t", tableQualifiedName);
 
@@ -25,7 +25,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets FROM wallaby.backfill_state",
+            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets FROM wallaby.backfill_state",
             connection);
 
         var results = new List<BackfillState>();
@@ -173,43 +173,15 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
             ct);
     }
 
-    public async Task<IReadOnlyDictionary<string, IReadOnlySet<string>>> ListTargetsAsync(CancellationToken ct)
-    {
-        await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, target FROM wallaby.backfill_targets", connection);
-
-        var results = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            var table = reader.GetString(0);
-            if (!results.TryGetValue(table, out var targets))
-            {
-                results[table] = targets = new HashSet<string>(StringComparer.Ordinal);
-            }
-            ((HashSet<string>)targets).Add(reader.GetString(1));
-        }
-        return results;
-    }
-
     public async Task SetTargetsAsync(
         string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct)
     {
-        // One statement, so the recorded set is never observed half-replaced.
         await using var cmd = dataSource.CreateCommand(
-            """
-            WITH removed AS (
-                DELETE FROM wallaby.backfill_targets
-                WHERE table_qualified = @t AND target <> ALL(@targets))
-            INSERT INTO wallaby.backfill_targets (table_qualified, target)
-            SELECT @t, unnest(@targets)
-            ON CONFLICT (table_qualified, target) DO NOTHING
-            """);
+            "UPDATE wallaby.backfill_state SET completed_targets = @targets WHERE table_qualified = @t");
         cmd.Parameters.AddWithValue("t", tableQualifiedName);
-        cmd.Parameters.Add(new NpgsqlParameter<string[]>("targets", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text)
+        cmd.Parameters.Add(new NpgsqlParameter<string[]?>("targets", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text)
         {
-            TypedValue = [.. targets],
+            TypedValue = targets.Count == 0 ? null : [.. targets],
         });
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -241,6 +213,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
             EstimatedRows = estimatedRows,
             StartedAt = startedAt,
             RunTargets = reader.IsDBNull(columnOffset + 11) ? null : reader.GetFieldValue<string[]>(columnOffset + 11),
+            CompletedTargets = reader.IsDBNull(columnOffset + 12) ? null : reader.GetFieldValue<string[]>(columnOffset + 12),
         };
     }
 }

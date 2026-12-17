@@ -45,17 +45,9 @@ public sealed class WallabyModel
             list.Add(binding);
         }
 
-        _pathsByStartTable = new Dictionary<(string, string), List<DependentPathBinding>>();
-        foreach (var path in DependentPaths)
-        {
-            var key = (path.StartTable.Schema, path.StartTable.TableName);
-            if (!_pathsByStartTable.TryGetValue(key, out var list))
-            {
-                list = [];
-                _pathsByStartTable[key] = list;
-            }
-            list.Add(path);
-        }
+        _pathsByStartTable = DependentPaths
+            .GroupBy(p => (p.StartTable.Schema, p.StartTable.TableName))
+            .ToDictionary(g => g.Key, g => g.ToList());
 
         // Every column a fan-out reads from a changed row, per source table.
         var readColumns = dependentBindings

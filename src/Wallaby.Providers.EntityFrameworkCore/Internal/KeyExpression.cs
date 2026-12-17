@@ -34,7 +34,7 @@ internal static class KeyExpression
                 $"e => EF.Property<int>(e, \"OrderId\"), or e => new {{ e.A, e.B }}), got: {source.Body}."),
         };
 
-    private static Expression Unconvert(Expression expression)
+    internal static Expression Unconvert(Expression expression)
     {
         while (expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } unary)
         {

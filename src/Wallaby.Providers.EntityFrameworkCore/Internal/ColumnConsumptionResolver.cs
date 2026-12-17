@@ -150,13 +150,10 @@ internal static class ColumnConsumptionResolver
             foreach (var declaration in declarations)
             {
                 var resolved = DependencyAnalyzer.Resolve(entityType, declaration);
-                foreach (var resolution in resolved.Bindings)
+                foreach (var lookup in resolved.Binding.Lookup)
                 {
-                    foreach (var lookup in resolution.Lookup)
-                    {
-                        AddByColumnName(byType, entityType, lookup.PrimaryColumn);
-                        AddByColumnName(byType, resolution.DependentEntityType, lookup.DependentColumn);
-                    }
+                    AddByColumnName(byType, entityType, lookup.PrimaryColumn);
+                    AddByColumnName(byType, resolved.Binding.DependentEntityType, lookup.DependentColumn);
                 }
                 // Each hop is also the start of a shorter path (or the last hop's lookup), so the
                 // start columns cover every column a path reads from a changed row.

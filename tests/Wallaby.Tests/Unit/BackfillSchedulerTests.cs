@@ -132,7 +132,7 @@ public class BackfillSchedulerTests
     {
         /// <summary>Requests, purges (appended by <see cref="PurgingSink"/>), fresh-run saves and target writes, in order.</summary>
         public List<string> Events { get; } = [];
-        public Dictionary<string, IReadOnlySet<string>> Recorded { get; } = [];
+        public Dictionary<string, string[]> Recorded { get; } = [];
         public List<string> Saved { get; } = [];
         public List<BackfillState> SavedStates { get; } = [];
         public List<string> Failed { get; } = [];
@@ -166,9 +166,9 @@ public class BackfillSchedulerTests
             => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<BackfillState>>(
-                MappedTables.Select(stateFor).OfType<BackfillState>().ToList());
-        public Task<IReadOnlyDictionary<string, IReadOnlySet<string>>> ListTargetsAsync(CancellationToken ct)
-            => Task.FromResult<IReadOnlyDictionary<string, IReadOnlySet<string>>>(Recorded);
+                MappedTables.Select(stateFor).OfType<BackfillState>()
+                    .Select(s => s with { CompletedTargets = Recorded.GetValueOrDefault(s.TableQualifiedName) })
+                    .ToList());
         public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
         {
             Events.Add($"targets {t} [{string.Join(",", targets)}]");
@@ -239,15 +239,15 @@ public class BackfillSchedulerTests
     public void A_completed_table_with_an_unrecorded_destination_is_fresh_without_a_purge()
     {
         BackfillScheduler.Decide(
-                State(BackfillStatus.Completed, "v1"), "v1", purgeOnVersionChange: true, Defaults,
-                ["search/products", "search/all"], new HashSet<string>(Search))
+                State(BackfillStatus.Completed, "v1") with { CompletedTargets = Search }, "v1",
+                purgeOnVersionChange: true, Defaults, ["search/products", "search/all"])
             .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: false));
     }
 
     [Test]
     public void A_completed_table_with_no_recorded_destinations_is_skipped()
     {
-        BackfillScheduler.Decide(State(BackfillStatus.Completed, "v1"), "v1", false, Defaults, Search, recordedTargets: null)
+        BackfillScheduler.Decide(State(BackfillStatus.Completed, "v1"), "v1", false, Defaults, Search)
             .Action.ShouldBe(BackfillAction.Skip);
     }
 
@@ -256,7 +256,7 @@ public class BackfillSchedulerTests
     {
         var options = new BackfillSchedulerOptions { AutoBackfillOnVersionChange = false };
         BackfillScheduler.Decide(
-                State(BackfillStatus.Completed, "v1"), "v1", false, options, ["search/all"], new HashSet<string>(Search))
+                State(BackfillStatus.Completed, "v1") with { CompletedTargets = Search }, "v1", false, options, ["search/all"])
             .Action.ShouldBe(BackfillAction.Skip);
     }
 
@@ -294,7 +294,7 @@ public class BackfillSchedulerTests
     public async Task A_destination_no_mapping_delivers_to_is_forgotten()
     {
         var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
-        store.Recorded["public.products"] = new HashSet<string> { "search/products", "search/old" };
+        store.Recorded["public.products"] = ["search/products", "search/old"];
         var scheduler = SchedulerFor(
             store, out var dataSource, tables: [Mapped("products", Target("search", "products"))]);
         await using var _ = dataSource;
@@ -308,7 +308,7 @@ public class BackfillSchedulerTests
     public async Task A_pending_destination_is_not_recorded_as_done_when_auto_backfill_is_off()
     {
         var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
-        store.Recorded["public.products"] = new HashSet<string> { "search/products" };
+        store.Recorded["public.products"] = ["search/products"];
         var scheduler = SchedulerFor(
             store, out var dataSource,
             tables: [Mapped("products", Target("search", "products"), Target("search", "all"))],
@@ -324,7 +324,7 @@ public class BackfillSchedulerTests
     public async Task A_new_destination_starts_a_fresh_run_stamped_with_the_current_destinations()
     {
         var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
-        store.Recorded["public.products"] = new HashSet<string> { "search/products" };
+        store.Recorded["public.products"] = ["search/products"];
         var scheduler = SchedulerFor(
             store, out var dataSource,
             tables: [Mapped("products", Target("search", "products"), Target("search", "all"))]);
@@ -345,8 +345,8 @@ public class BackfillSchedulerTests
         var store = new RecordingStore(t => t == "public.products"
             ? Row(t, BackfillStatus.Requested, purge: true)
             : Row(t, BackfillStatus.Completed));
-        store.Recorded["public.orders"] = new HashSet<string> { "search/all" };
-        store.Recorded["public.customers"] = new HashSet<string> { "search/customers" };
+        store.Recorded["public.orders"] = ["search/all"];
+        store.Recorded["public.customers"] = ["search/customers"];
         var scheduler = SchedulerFor(
             store, out var dataSource,
             tables:
@@ -424,7 +424,7 @@ public class BackfillSchedulerTests
         var store = new RecordingStore(t => t == "public.products"
             ? Row(t, BackfillStatus.Requested, purge: true)
             : Row(t, BackfillStatus.Completed));
-        store.Recorded["public.orders"] = new HashSet<string> { "log/all" };
+        store.Recorded["public.orders"] = ["log/all"];
         var scheduler = SchedulerFor(
             store, out var dataSource,
             tables: [Mapped("products", Target("log", "all")), Mapped("orders", Target("log", "all"))],
@@ -442,7 +442,7 @@ public class BackfillSchedulerTests
         var store = new RecordingStore(t => t == "public.products"
             ? Row(t, BackfillStatus.Requested, purge: true)
             : Row(t, BackfillStatus.Completed));
-        store.Recorded["public.orders"] = new HashSet<string> { "search/all" };
+        store.Recorded["public.orders"] = ["search/all"];
         var scheduler = SchedulerFor(
             store, out var dataSource,
             tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
@@ -512,9 +512,6 @@ public class BackfillSchedulerTests
 
         public Task<bool> CancelRequestAsync(string t, CancellationToken ct) => Task.FromResult(false);
 
-        public Task<IReadOnlyDictionary<string, IReadOnlySet<string>>> ListTargetsAsync(CancellationToken ct)
-            => Task.FromResult<IReadOnlyDictionary<string, IReadOnlySet<string>>>(
-                new Dictionary<string, IReadOnlySet<string>>());
         public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
             => Task.CompletedTask;
         public INotifySubscription Subscribe() => new WaitSignal(Events, onWait);

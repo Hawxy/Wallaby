@@ -71,21 +71,17 @@ internal sealed class DependentChangeResolver(
         // Group distinct lookup tuples per binding across the whole transaction so each binding resolves
         // with one consolidated query instead of one query per triggering change. Consuming the changes as
         // a stream (and flushing full chunks to the queue as they fill) keeps memory flat even for a
-        // spilled (streamed) transaction touching millions of keys. Keyed by the binding or path binding.
-        Dictionary<object, BindingAccumulator>? perBinding = null;
+        // spilled (streamed) transaction touching millions of keys. The list holds every accumulator
+        // (bindings and paths) in first-use order.
+        List<BindingAccumulator>? accumulators = null;
+        Dictionary<DependentBinding, BindingAccumulator>? perBinding = null;
         Dictionary<DependentPathBinding, PathStartKeys>? perPath = null;
         var chunksEnqueued = 0;
 
-        BindingAccumulator AccumulatorFor(object source, CapturedTable primaryTable, CapturedTable sourceTable)
+        BindingAccumulator NewAccumulator(CapturedTable primaryTable, string[] primaryColumns, CapturedTable sourceTable)
         {
-            perBinding ??= [];
-            if (!perBinding.TryGetValue(source, out var acc))
-            {
-                var primaryColumns = source is DependentBinding binding
-                    ? LookupColumns(binding)
-                    : [.. primaryTable.PrimaryKey.Select(c => c.ColumnName)];
-                perBinding[source] = acc = new BindingAccumulator(primaryTable, primaryColumns, sourceTable);
-            }
+            var acc = new BindingAccumulator(primaryTable, primaryColumns, sourceTable);
+            (accumulators ??= []).Add(acc);
             return acc;
         }
 
@@ -125,8 +121,9 @@ internal sealed class DependentChangeResolver(
 
         // Follows the buffered start keys through the path's hops; the primary keys they reach are
         // accepted like any binding's lookup values.
-        async ValueTask ResolvePathAsync(DependentPathBinding path, PathStartKeys start, BindingAccumulator acc)
+        async ValueTask ResolvePathAsync(DependentPathBinding path, PathStartKeys start)
         {
+            var acc = start.Accumulator;
             object?[][] keys = [.. start.Keys];
             start.Keys.Clear();
             var open = await connection.OpenAsync(ct);
@@ -142,16 +139,17 @@ internal sealed class DependentChangeResolver(
 
         async ValueTask AcceptStartAsync(DependentPathBinding path, object?[] keys, RawChange change)
         {
-            var acc = AccumulatorFor(path, path.PrimaryTable, path.StartTable);
-            if (acc.Overflowed)
-            {
-                return;
-            }
-
             perPath ??= [];
             if (!perPath.TryGetValue(path, out var start))
             {
-                perPath[path] = start = new PathStartKeys();
+                perPath[path] = start = new PathStartKeys(NewAccumulator(
+                    path.PrimaryTable, [.. path.PrimaryTable.PrimaryKey.Select(c => c.ColumnName)], path.StartTable));
+            }
+
+            var acc = start.Accumulator;
+            if (acc.Overflowed)
+            {
+                return;
             }
 
             start.Representative = change;
@@ -168,7 +166,7 @@ internal sealed class DependentChangeResolver(
             }
             if (start.Keys.Count >= chunkSize)
             {
-                await ResolvePathAsync(path, start, acc);
+                await ResolvePathAsync(path, start);
             }
         }
 
@@ -199,7 +197,12 @@ internal sealed class DependentChangeResolver(
                     continue;
                 }
 
-                var acc = AccumulatorFor(binding, binding.PrimaryTable, binding.DependentTable);
+                perBinding ??= [];
+                if (!perBinding.TryGetValue(binding, out var acc))
+                {
+                    perBinding[binding] = acc = NewAccumulator(
+                        binding.PrimaryTable, LookupColumns(binding), binding.DependentTable);
+                }
                 if (values is not null)
                 {
                     await AcceptAsync(acc, values, change);
@@ -228,25 +231,24 @@ internal sealed class DependentChangeResolver(
         {
             foreach (var (path, start) in perPath)
             {
-                var acc = AccumulatorFor(path, path.PrimaryTable, path.StartTable);
-                if (start.Keys.Count > 0 && !acc.Overflowed)
+                if (start.Keys.Count > 0 && !start.Accumulator.Overflowed)
                 {
-                    await ResolvePathAsync(path, start, acc);
+                    await ResolvePathAsync(path, start);
                 }
             }
         }
 
-        if (perBinding is null)
+        if (accumulators is null)
         {
             return [];
         }
 
-        var results = new List<FanoutResult>(perBinding.Count);
+        var results = new List<FanoutResult>(accumulators.Count);
         using var activity = _instr.StartDependentResolve();
         var totalSynthetic = 0;
         var offloaded = 0;
 
-        foreach (var acc in perBinding.Values)
+        foreach (var acc in accumulators)
         {
             if (acc.Overflowed)
             {
@@ -414,8 +416,9 @@ internal sealed class DependentChangeResolver(
     }
 
     // The distinct start keys of one path binding not yet followed through its hops.
-    private sealed class PathStartKeys
+    private sealed class PathStartKeys(BindingAccumulator accumulator)
     {
+        public BindingAccumulator Accumulator { get; } = accumulator;
         public HashSet<object?[]> Keys { get; } = new(LookupTupleComparer.Instance);
         public RawChange Representative { get; set; } = null!;
 

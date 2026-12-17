@@ -145,8 +145,6 @@ internal sealed class BackfillScheduler(
             states[row.TableQualifiedName] = row;
         }
 
-        var recorded = await store.ListTargetsAsync(ct);
-
         // Decide every table before anything runs: a purge empties destinations other tables may
         // share, so those tables have to be known (and queued) before the first purge.
         var plans = new Dictionary<string, BackfillDecision>(StringComparer.Ordinal);
@@ -154,12 +152,10 @@ internal sealed class BackfillScheduler(
         {
             var qualifiedName = table.Table.QualifiedName;
             var state = states.GetValueOrDefault(qualifiedName);
-            var recordedTargets = recorded.GetValueOrDefault(qualifiedName);
-            var decision = Decide(
-                state, table.TransformVersion, table.PurgeOnVersionChange, options, table.TargetKeys, recordedTargets);
+            var decision = Decide(state, table.TransformVersion, table.PurgeOnVersionChange, options, table.TargetKeys);
             if (decision.Action == BackfillAction.Skip)
             {
-                if (state?.Status == BackfillStatus.Completed && NeedsTargetSync(table.TargetKeys, recordedTargets))
+                if (state?.Status == BackfillStatus.Completed && NeedsTargetSync(table.TargetKeys, state.CompletedTargets))
                 {
                     // A table completed before destinations were recorded adopts its current set, and
                     // a destination no mapping delivers to any more is forgotten.
@@ -177,10 +173,7 @@ internal sealed class BackfillScheduler(
             plans[qualifiedName] = decision;
         }
 
-        foreach (var failed in await PurgeAsync(plans, states, TrackRetry, ct))
-        {
-            plans.Remove(failed);
-        }
+        await PurgeAsync(plans, states, TrackRetry, ct);
 
         foreach (var table in tables)
         {
@@ -230,19 +223,18 @@ internal sealed class BackfillScheduler(
     /// its documents; each destination is then purged once. Purging before the snapshot read converges:
     /// the snapshot re-upserts every row that exists at read time, and live changes win over snapshot
     /// rows within each chunk window. A crash before a table's fresh-run save re-detects the purge and
-    /// repeats it (idempotent). Returns the tables whose purge failed, which do not run this pass.
+    /// repeats it (idempotent). A table whose purge failed leaves the plans and does not run this pass.
     /// </summary>
-    private async Task<List<string>> PurgeAsync(
+    private async Task PurgeAsync(
         Dictionary<string, BackfillDecision> plans, Dictionary<string, BackfillState> states,
         Action<DateTimeOffset> trackRetry, CancellationToken ct)
     {
-        var failed = new List<string>();
         var purging = tables
             .Where(t => plans.TryGetValue(t.Table.QualifiedName, out var d) && d is { Action: BackfillAction.Fresh, Purge: true })
             .ToList();
         if (purging.Count == 0)
         {
-            return failed;
+            return;
         }
 
         var destinations = purging
@@ -288,11 +280,10 @@ internal sealed class BackfillScheduler(
             }
             catch (Exception ex)
             {
-                failed.Add(qualifiedName);
+                plans.Remove(qualifiedName);
                 trackRetry(await FailAsync(qualifiedName, states.GetValueOrDefault(qualifiedName), ex, ct));
             }
         }
-        return failed;
     }
 
     // Left to escape, one failing table would fault the whole leader session and stall CDC for every
@@ -310,7 +301,7 @@ internal sealed class BackfillScheduler(
     private static bool InBackoff(BackfillState? state, out DateTimeOffset notBefore)
     {
         notBefore = state?.NextAttemptAt ?? default;
-        return state?.NextAttemptAt is not null && notBefore > DateTimeOffset.UtcNow;
+        return notBefore > DateTimeOffset.UtcNow;
     }
 
     private static bool Covers(IReadOnlyCollection<string> have, IReadOnlyCollection<string> need)
@@ -318,19 +309,19 @@ internal sealed class BackfillScheduler(
 
     // Nothing recorded yet, or the current set dropped a destination. A current set with a destination
     // the record lacks is left alone: that is a pending backfill, not something to record as done.
-    private static bool NeedsTargetSync(IReadOnlyList<string> current, IReadOnlySet<string>? recordedTargets)
+    private static bool NeedsTargetSync(IReadOnlyList<string> current, IReadOnlyList<string>? recordedTargets)
         => recordedTargets is null
             ? current.Count > 0
             : Covers(recordedTargets, current) && recordedTargets.Count != current.Count;
 
     /// <summary>
     /// Pure decision used by the scheduler (separated for testability). <paramref name="currentTargets"/>
-    /// are the destinations the table's mappings deliver to now and <paramref name="recordedTargets"/>
-    /// the ones its last completed backfill reached; with no current set the destinations play no part.
+    /// are the destinations the table's mappings deliver to now; with no current set the destinations
+    /// play no part.
     /// </summary>
     public static BackfillDecision Decide(
         BackfillState? state, string? declaredVersion, bool purgeOnVersionChange, BackfillSchedulerOptions options,
-        IReadOnlyList<string>? currentTargets = null, IReadOnlySet<string>? recordedTargets = null)
+        IReadOnlyList<string>? currentTargets = null)
     {
         if (state is null)
         {
@@ -355,7 +346,7 @@ internal sealed class BackfillScheduler(
             // A destination no completed backfill has reached is empty, so nothing is purged for it.
             // With nothing recorded the table predates the record and adopts its current set instead.
             BackfillStatus.Completed when options.AutoBackfillOnVersionChange && currentTargets is not null
-                && recordedTargets is { Count: > 0 } && !Covers(recordedTargets, currentTargets)
+                && state.CompletedTargets is { Count: > 0 } completed && !Covers(completed, currentTargets)
                 => new(BackfillAction.Fresh, Purge: false),
             _ => new(BackfillAction.Skip, Purge: false),
         };

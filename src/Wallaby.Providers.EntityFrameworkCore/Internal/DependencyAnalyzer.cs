@@ -25,9 +25,9 @@ internal static class DependencyAnalyzer
 
         return declaration switch
         {
-            NavigationDependency navigation => new([Analyze(primary, navigation.Navigation)], []),
-            KeyColumnDependency key => new([ResolveKey(primary, key)], []),
-            ReferenceDependency reference => new([ResolveReferencedKey(primary, reference)], []),
+            NavigationDependency navigation => new(Analyze(primary, navigation.Navigation), []),
+            KeyColumnDependency key => new(ResolveKey(primary, key), []),
+            ReferenceDependency reference => new(ResolveReferencedKey(primary, reference), []),
             PathDependency path => ResolvePath(primary, path),
             _ => throw new WallabyConfigurationException(
                 $"Dependency declaration '{declaration.GetType().Name}' on '{primary.ClrType.Name}' is not " +
@@ -100,7 +100,7 @@ internal static class DependencyAnalyzer
         }
 
         var last = hops[^1];
-        return new ResolvedDependency([BuildResolution(primary, last.EntityType, last.Next, primaryKey, method)], paths);
+        return new ResolvedDependency(BuildResolution(primary, last.EntityType, last.Next, primaryKey, method), paths);
     }
 
     private static IEntityType FindEntityType(IEntityType primary, Type clrType, string method)
@@ -184,14 +184,7 @@ internal static class DependencyAnalyzer
     /// (which <see cref="Analyze"/> rejects with its own error).</summary>
     public static string? TryExtractMemberName(LambdaExpression expression)
     {
-        var body = expression.Body;
-        while (body is UnaryExpression unary
-               && (unary.NodeType == ExpressionType.Convert || unary.NodeType == ExpressionType.ConvertChecked))
-        {
-            body = unary.Operand;
-        }
-
-        return body is MemberExpression member ? member.Member.Name : null;
+        return KeyExpression.Unconvert(expression.Body) is MemberExpression member ? member.Member.Name : null;
     }
 
     private static string ExtractMemberName(LambdaExpression expression, Type primaryClrType)
@@ -287,6 +280,5 @@ internal sealed record PathResolution(
 internal sealed record PathHopResolution(
     IEntityType EntityType, IReadOnlyList<string> MatchColumns, IReadOnlyList<string> NextColumns);
 
-/// <summary>Everything one declaration resolves to: its one-hop lookups and its paths.</summary>
-internal sealed record ResolvedDependency(
-    IReadOnlyList<DependencyResolution> Bindings, IReadOnlyList<PathResolution> Paths);
+/// <summary>Everything one declaration resolves to: its one-hop lookup and its paths.</summary>
+internal sealed record ResolvedDependency(DependencyResolution Binding, IReadOnlyList<PathResolution> Paths);

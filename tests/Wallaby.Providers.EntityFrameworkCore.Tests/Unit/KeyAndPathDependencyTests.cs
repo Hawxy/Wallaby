@@ -50,7 +50,7 @@ public class KeyAndPathDependencyTests
             EntityType<Category>(), new KeyColumnDependency(typeof(Product), [nameof(Product.CategoryId)]));
 
         resolved.Paths.ShouldBeEmpty();
-        var resolution = resolved.Bindings.ShouldHaveSingleItem();
+        var resolution = resolved.Binding;
         resolution.DependentEntityType.ClrType.ShouldBe(typeof(Product));
         resolution.Lookup.ShouldBe([new DependentLookupColumn("CategoryId", "Id")]);
     }
@@ -61,7 +61,7 @@ public class KeyAndPathDependencyTests
         var resolved = DependencyAnalyzer.Resolve(
             EntityType<Product>(), new ReferenceDependency(typeof(Category), [nameof(Product.CategoryId)]));
 
-        var resolution = resolved.Bindings.ShouldHaveSingleItem();
+        var resolution = resolved.Binding;
         resolution.DependentEntityType.ClrType.ShouldBe(typeof(Category));
         resolution.Lookup.ShouldBe([new DependentLookupColumn("Id", "CategoryId")]);
     }
@@ -83,7 +83,7 @@ public class KeyAndPathDependencyTests
         resolved.Paths[1].Hops.Select(h => h.EntityType.ClrType).ShouldBe([typeof(Order)]);
 
         // The last hop holds the primary key directly.
-        var last = resolved.Bindings.ShouldHaveSingleItem();
+        var last = resolved.Binding;
         last.DependentEntityType.ClrType.ShouldBe(typeof(Order));
         last.Lookup.ShouldBe([new DependentLookupColumn("CustomerId", "Id")]);
     }
@@ -98,7 +98,7 @@ public class KeyAndPathDependencyTests
                 [new DependencyPathHop(typeof(OrderLine), [nameof(OrderLine.ProductId)], [nameof(OrderLine.OrderId)])]));
 
         resolved.Paths.ShouldHaveSingleItem().StartColumns.ShouldBe(["Id"]);
-        resolved.Bindings.ShouldHaveSingleItem().Lookup.ShouldBe([new DependentLookupColumn("OrderId", "Id")]);
+        resolved.Binding.Lookup.ShouldBe([new DependentLookupColumn("OrderId", "Id")]);
     }
 
     [Test]

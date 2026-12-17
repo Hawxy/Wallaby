@@ -158,14 +158,11 @@ internal static class EfCoreCaptureModelBuilder
             var seen = new HashSet<(string Schema, string Table, string Lookup)>();
             foreach (var resolved in declarations.Select(d => DependencyAnalyzer.Resolve(entityType, d)))
             {
-                foreach (var resolution in resolved.Bindings)
+                var resolution = resolved.Binding;
+                var depTable = GetOrAddDependentTable(byQualifiedName, resolution.DependentEntityType, consumedProperties);
+                var lookup = string.Join(",", resolution.Lookup.Select(l => $"{l.DependentColumn}>{l.PrimaryColumn}"));
+                if (seen.Add((depTable.Schema, depTable.TableName, lookup)))
                 {
-                    var depTable = GetOrAddDependentTable(byQualifiedName, resolution.DependentEntityType, consumedProperties);
-                    var lookup = string.Join(",", resolution.Lookup.Select(l => $"{l.DependentColumn}>{l.PrimaryColumn}"));
-                    if (!seen.Add((depTable.Schema, depTable.TableName, lookup)))
-                    {
-                        continue;
-                    }
                     foreach (var lookupColumn in resolution.Lookup)
                     {
                         EnsureLookupColumnCaptured(entityType, depTable, lookupColumn.DependentColumn);

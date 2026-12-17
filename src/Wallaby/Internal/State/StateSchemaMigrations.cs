@@ -214,12 +214,8 @@ internal static class StateSchemaMigrations
     /// delivered to, and the destinations the current run started with.
     /// </summary>
     private const string BackfillTargets = """
-        CREATE TABLE IF NOT EXISTS wallaby.backfill_targets (
-            table_qualified text NOT NULL,
-            target text NOT NULL,
-            updated_at timestamptz NOT NULL DEFAULT now(),
-            PRIMARY KEY (table_qualified, target));
         ALTER TABLE wallaby.backfill_state ADD COLUMN IF NOT EXISTS run_targets text[];
+        ALTER TABLE wallaby.backfill_state ADD COLUMN IF NOT EXISTS completed_targets text[];
         """;
 
     public static readonly IReadOnlyList<(int Version, string Ddl)> Steps =

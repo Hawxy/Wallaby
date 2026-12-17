@@ -30,6 +30,10 @@ internal static class DependentPathReader
             }
             yield break;
         }
+        if (keys.Count == 0)
+        {
+            yield break;
+        }
 
         var hop = hops[level];
         foreach (var filter in KeysetFilter.ForLookup(hop.MatchColumns, keys))
@@ -69,18 +73,7 @@ internal static class DependentPathReader
             $"SELECT DISTINCT {nextList} FROM {PgExec.QuoteTable(hop.Table.Schema, hop.Table.TableName)} " +
             $"WHERE {filter.PredicateSql} AND {notNull}{after} ORDER BY {nextList} LIMIT @limit",
             connection);
-        for (var i = 0; i < filter.Parameters.Count; i++)
-        {
-            cmd.Parameters.AddWithValue($"f{i}", filter.Parameters[i] ?? DBNull.Value);
-        }
-        if (cursor is not null)
-        {
-            for (var i = 0; i < cursor.Length; i++)
-            {
-                cmd.Parameters.AddWithValue($"p{i}", cursor[i]!);
-            }
-        }
-        cmd.Parameters.AddWithValue("limit", pageSize);
+        KeysetPager.BindPage(cmd, filter, cursor, pageSize);
 
         var page = new List<object?[]>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
