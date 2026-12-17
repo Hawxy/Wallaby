@@ -105,13 +105,6 @@ it the entity that lost the row isn't re-emitted. Self-config warns at startup w
 change is safe to make. Join tables and owned side tables normally key on the foreign key and don't
 need it.
 
-::: warning Upgrading from 1.5 or earlier
-Apply that DDL only once every node runs 1.6 or later, or
-[widen the publications](/operations/external-control#widening-publications-for-schema-migrations)
-first. Older versions publish a dependent-only table with a column list, and Postgres rejects `UPDATE`
-and `DELETE` on a `FULL` table whose column list doesn't cover every column.
-:::
-
 #### Dependencies without a navigation
 
 Models that keep aggregates apart often relate them by key only, with no navigation property to point

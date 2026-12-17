@@ -31,29 +31,17 @@ mapping's version re-snapshots the table, and the snapshot flows through every m
 
 ### New destinations
 
-Wallaby records which sink destinations each table's last completed backfill delivered to. When you add
+Wallaby records which sink destinations each table's last completed backfill was delivered to. When you add
 a mapping that sends an already-backfilled table to a destination outside that set (another sink, or
-another destination on the same sink), the table is backfilled again so the new destination is filled,
-with no version bump. No purge runs for it, since the new destination starts empty.
+another destination on the same sink), the table is backfilled.
 
-- It is governed by `AutoBackfillOnVersionChange`, the same as a version bump. With that off, the new
+- It is governed by `AutoBackfillOnVersionChange`. With that off, the new
   destination only receives live changes until you request a backfill.
 - The backfill is still per table, so the snapshot is **re-delivered to every mapping of the table**, not
-  just the new one. Search sinks upsert the same documents again; Kafka and HTTP consumers see the rows
-  again as backfill records.
-- A backfill that was interrupted and resumes with an extra destination starts over, as the new
+  just the new one.
+- A backfill that was interrupted with an extra destination starts over, as the new
   destination missed the chunks already delivered.
-- Scoped (per-tenant) destinations count as one destination per mapping, so a new tenant index is not
-  treated as new.
-
-::: warning Upgrading from before 1.6
-Destinations are not recorded for backfills that completed on an earlier version. On the first start
-after the upgrade each completed table adopts its current destinations as already filled. A mapping
-added in that same deploy is therefore not backfilled automatically: add it in a later deploy, or bump
-its backfill version. A backfill that was still in progress during the upgrade starts over once, since
-the destinations it began with were not recorded.
-:::
-
+  
 ## Manual backfill
 
 You might want to integrate backfill management as part of a wider backoff solution and run it manually.
