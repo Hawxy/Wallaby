@@ -62,6 +62,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
             logger.ModelWarning(warning);
         }
 
+        var sinks = config.Sinks.ToDictionary(s => s.Name, s => s.Factory(services));
         var mappings = new List<EntityMapping>();
         // Backfill state is per table: a table mapped to several sinks appears once, with the composite
         // of its mappings' declared versions as the version key and every mapping's (sink, destination)
@@ -69,6 +70,8 @@ internal sealed class WallabyComponents : IAsyncDisposable
         var backfillByTable = new Dictionary<string, BackfillTableAccumulator>(StringComparer.Ordinal);
         foreach (var sink in config.Sinks)
         {
+            var instance = sinks[sink.Name];
+            SinkDestinations.ValidateDistinct(sink, SinkDestinations.Resolve(instance, destination: null));
             foreach (var registration in sink.Mappings)
             {
                 var captured = model.FindByClrType(registration.EntityClrType)
@@ -97,7 +100,8 @@ internal sealed class WallabyComponents : IAsyncDisposable
                 }
                 entry.PurgeOnVersionChange |= registration.PurgeOnBackfillVersionChange;
                 entry.Targets.Add(new SinkPurgeTarget(
-                    sink.Name, registration.Destination, registration.DestinationSelector is not null));
+                    sink.Name, SinkDestinations.Resolve(instance, registration.Destination),
+                    registration.DestinationSelector is not null));
             }
         }
         var backfillTables = backfillByTable.Values
@@ -107,7 +111,6 @@ internal sealed class WallabyComponents : IAsyncDisposable
                 v.Targets.Distinct().ToArray()))
             .ToList();
 
-        var sinks = config.Sinks.ToDictionary(s => s.Name, s => s.Factory(services));
         var backfillStore = new PostgresBackfillStore(dataSource.Source);
         var checkpointsDirect = new PostgresCheckpointStore(dataSource.Source);
         var dependentResolver = model.HasFanout

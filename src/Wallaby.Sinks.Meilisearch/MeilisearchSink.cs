@@ -18,7 +18,7 @@ namespace Wallaby.Sinks.Meilisearch;
 /// <see cref="ClientNameFor"/>), so proxies, resilience handlers, and lifetimes are configured on the
 /// named client.
 /// </summary>
-public sealed class MeilisearchSink : ISink, ISinkInitializer, ISinkPurger
+public sealed class MeilisearchSink : ISink, ISinkDefaultDestination, ISinkInitializer, ISinkPurger
 {
     private static readonly SearchValues<string> PermanentErrorCodes = SearchValues.Create(
         [
@@ -175,6 +175,8 @@ public sealed class MeilisearchSink : ISink, ISinkInitializer, ISinkPurger
             }
         }
     }
+
+    string? ISinkDefaultDestination.DefaultDestination => _options.DefaultIndex;
 
     /// <inheritdoc />
     public string Name { get; }

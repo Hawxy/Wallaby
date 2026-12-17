@@ -42,19 +42,12 @@ public sealed class SinkMappingBuilder
 
     /// <summary>
     /// Map an entity to this sink: declares the entity's table for capture and configures how its documents
-    /// are shaped and addressed (<c>UsingTransform</c>, <c>ToDestination</c>, ...). An entity maps at most
-    /// once per sink; the same entity may be mapped under several sinks, each mapping running its own
-    /// transform.
+    /// are shaped and addressed (<c>UsingTransform</c>, <c>ToDestination</c>, ...). An entity may be mapped
+    /// several times, under one sink or several, each mapping running its own transform. Mappings of one
+    /// entity on the same sink need distinct destinations.
     /// </summary>
     public EntityMapBuilder<TEntity> Map<TEntity>() where TEntity : class
     {
-        if (_sink.Mappings.Any(m => m.EntityClrType == typeof(TEntity)))
-        {
-            throw new WallabyConfigurationException(
-                $"Sink '{_sink.Name}' already maps {typeof(TEntity).Name}. An entity maps at most once per " +
-                "sink; route it to another sink or fold the difference into the mapping's transform.");
-        }
-
         var registration = new MappingRegistration { EntityClrType = typeof(TEntity) };
         _sink.Mappings.Add(registration);
         return new EntityMapBuilder<TEntity>(registration);

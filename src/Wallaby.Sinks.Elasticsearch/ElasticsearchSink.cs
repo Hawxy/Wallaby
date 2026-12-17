@@ -14,7 +14,7 @@ namespace Wallaby.Sinks.Elasticsearch;
 /// indices are not created or configured by the sink: they auto-create on first write unless pre-created
 /// with explicit settings/mappings. A purge empties an index with <c>_delete_by_query</c>.
 /// </summary>
-public sealed class ElasticsearchSink : ISink, ISinkPurger, IDisposable
+public sealed class ElasticsearchSink : ISink, ISinkDefaultDestination, ISinkPurger, IDisposable
 {
     private readonly ElasticsearchSinkOptions _options;
     private readonly ITransportConfiguration _settings;
@@ -72,6 +72,8 @@ public sealed class ElasticsearchSink : ISink, ISinkPurger, IDisposable
         var index = SinkDestination.Resolve(record, _options.DefaultIndex, Name, nameof(_options.DefaultIndex));
         return record.IsDeletion ? BulkAction.Delete(record.DocumentId, index) : BulkAction.Index(record.DocumentId, index);
     }
+
+    string? ISinkDefaultDestination.DefaultDestination => _options.DefaultIndex;
 
     /// <inheritdoc />
     public string Name { get; }

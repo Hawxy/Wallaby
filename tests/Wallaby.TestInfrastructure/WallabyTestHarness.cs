@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Wallaby.Abstractions;
 using Wallaby.Diagnostics;
+using Wallaby.Internal;
 using Wallaby.Internal.Backfill;
 using Wallaby.Internal.Pipeline;
 using Wallaby.Internal.Replication;
@@ -415,7 +416,9 @@ public sealed class WallabyTestHarness : IAsyncDisposable
             ? _sinks.Keys.Select(name => new SinkPurgeTarget(name, Destination: null, Scoped: false)).ToList()
             : _mappings
                 .Where(m => m.EntityClrType == entityClrType)
-                .Select(m => new SinkPurgeTarget(m.SinkName, m.Destination, m.DestinationSelector is not null))
+                .Select(m => new SinkPurgeTarget(
+                    m.SinkName, SinkDestinations.Resolve(_sinks[m.SinkName], m.Destination),
+                    m.DestinationSelector is not null))
                 .Distinct()
                 .ToList();
 

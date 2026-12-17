@@ -25,6 +25,7 @@ public class MappingChangeRouterTelemetryTests
         var measurement = duration.GetMeasurementSnapshot().ShouldHaveSingleItem();
         measurement.Tags["wallaby.entity"].ShouldBe("Doc");
         measurement.Tags["wallaby.sink"].ShouldBe("sink");
+        measurement.Tags["wallaby.destination"].ShouldBe("dest");
         var captured = activities.Last("transform");
         captured.ShouldNotBeNull();
         captured!.GetTagItem("wallaby.entity").ShouldBe("Doc");

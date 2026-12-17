@@ -8,7 +8,7 @@ namespace Wallaby.Internal.Pipeline;
 
 /// <summary>
 /// Routes change events using per-entity <see cref="EntityMapping"/>s. An entity type may carry several
-/// mappings (at most one per sink). Each entity's changes collapse to the last change per source key; each
+/// mappings (several per sink when their destinations differ). Each entity's changes collapse to the last change per source key; each
 /// mapping then runs its transform over the non-delete changes, <em>sub-grouped by scope key</em> (e.g. tenant)
 /// so each invocation gets a same-scope enrichment session and only that scope's changes. A missing or null
 /// document becomes a deletion. Deletes are routed directly by key (no transform), but still resolve their
@@ -120,7 +120,7 @@ internal sealed class MappingChangeRouter : IChangeRouter
                 $"failed on a batch of {changes.Count} change(s) from {changes[0].Metadata.QualifiedTableName} " +
                 $"starting at commit {new NpgsqlLogSequenceNumber(changes[0].Metadata.CommitLsn)}: {ex.Message}", ex);
         }
-        _instr.RecordTransformDuration(entityName, mapping.SinkName, transformStart);
+        _instr.RecordTransformDuration(entityName, mapping.SinkName, mapping.DestinationTag, transformStart);
         return documents;
     }
 
