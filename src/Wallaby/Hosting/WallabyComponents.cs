@@ -78,17 +78,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
                     ?? throw new WallabyConfigurationException(
                         $"Mapped entity '{registration.EntityClrType.FullName}' is not captured. Ensure it is declared and mapped to a table.");
 
-                mappings.Add(new EntityMapping
-                {
-                    EntityClrType = registration.EntityClrType,
-                    SinkName = sink.Name,
-                    Destination = registration.Destination,
-                    Transform = registration.TransformFactory!(services),
-                    Sessions = providers.ProviderByMappedType[registration.EntityClrType].Sessions,
-                    DocumentIdSelector = registration.DocumentIdSelector,
-                    ScopeKeySelector = registration.ScopeKeySelector,
-                    DestinationSelector = registration.DestinationSelector,
-                });
+                mappings.Add(CreateMapping(sink.Name, registration, providers, services));
 
                 if (!backfillByTable.TryGetValue(captured.QualifiedName, out var entry))
                 {
@@ -157,6 +147,21 @@ internal sealed class WallabyComponents : IAsyncDisposable
             BackfillTables = backfillTables,
         };
     }
+
+    /// <summary>The routing rule for one registered mapping, with its transform and enrichment sessions resolved.</summary>
+    public static EntityMapping CreateMapping(
+        string sinkName, MappingRegistration registration, ResolvedProviderSet providers, IServiceProvider services)
+        => new()
+        {
+            EntityClrType = registration.EntityClrType,
+            SinkName = sinkName,
+            Destination = registration.Destination,
+            Transform = registration.TransformFactory!(services),
+            Sessions = providers.ProviderByMappedType[registration.EntityClrType].Sessions,
+            DocumentIdSelector = registration.DocumentIdSelector,
+            ScopeKeySelector = registration.ScopeKeySelector,
+            DestinationSelector = registration.DestinationSelector,
+        };
 
     /// <summary>Sinks are materialized once per host, so they are disposed here rather than per leader session.</summary>
     public ValueTask DisposeAsync() => SinkDisposal.DisposeAllAsync(Sinks.Values, Logger);
