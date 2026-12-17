@@ -10,6 +10,7 @@ public sealed class WallabyModel
     private readonly Dictionary<(string Schema, string Table), CapturedTable> _byQualifiedName;
     private readonly Dictionary<Type, CapturedTable> _byClrType;
     private readonly Dictionary<(string Schema, string Table), List<DependentBinding>> _bindingsByDependentTable;
+    private readonly Dictionary<(string Schema, string Table), string[]> _nonKeyLookupColumns;
 
     /// <summary>Create a model with no dependent fan-out bindings.</summary>
     public WallabyModel(IReadOnlyList<CapturedTable> tables)
@@ -41,6 +42,22 @@ public sealed class WallabyModel
             }
             list.Add(binding);
         }
+
+        _nonKeyLookupColumns = new Dictionary<(string, string), string[]>();
+        foreach (var (key, bindings) in _bindingsByDependentTable)
+        {
+            var dependent = bindings[0].DependentTable;
+            var outsideKey = bindings
+                .SelectMany(b => b.Lookup)
+                .Select(l => l.DependentColumn)
+                .Where(column => dependent.PrimaryKey.All(pk => pk.ColumnName != column))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (outsideKey.Length > 0)
+            {
+                _nonKeyLookupColumns[key] = outsideKey;
+            }
+        }
     }
 
     /// <summary>All captured tables (primary mappings plus any tables captured only for fan-out).</summary>
@@ -68,4 +85,15 @@ public sealed class WallabyModel
         => _bindingsByDependentTable.TryGetValue((schema, table), out var list)
             ? list
             : Array.Empty<DependentBinding>();
+
+    /// <summary>
+    /// The columns a fan-out reads from this table that are outside its primary key. A delete, or an
+    /// update that changes one, carries the old value only under <c>REPLICA IDENTITY FULL</c>; without it
+    /// the rows that depended on the old value are not re-emitted. Empty when every lookup column is a
+    /// key column, or the table is not a fan-out source.
+    /// </summary>
+    public IReadOnlyList<string> FindNonKeyLookupColumns(string schema, string table)
+        => _nonKeyLookupColumns.TryGetValue((schema, table), out var columns)
+            ? columns
+            : Array.Empty<string>();
 }

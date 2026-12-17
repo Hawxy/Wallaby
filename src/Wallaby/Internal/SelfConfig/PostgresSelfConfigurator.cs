@@ -159,17 +159,18 @@ internal sealed class PostgresSelfConfigurator(
 
     private IEnumerable<PublicationTableSpec> DesiredTables(WallabyModel model, bool widenPublications)
     {
-        // RequiresFullReplicaIdentity tables are never listed, regardless of current relreplident: the
-        // user is being told to flip them to FULL, and a list would turn that flip into publisher-side
-        // DML errors on the application's own UPDATE/DELETE statements. While widening is in effect,
-        // every table publishes whole so blocked column-type migrations can run.
+        // Tables that need REPLICA IDENTITY FULL (for a transform, or for a fan-out lookup outside the
+        // primary key) are never listed, regardless of current relreplident: the user is being told to
+        // flip them to FULL, and a list would turn that flip into publisher-side DML errors on the
+        // application's own UPDATE/DELETE statements. While widening is in effect, every table
+        // publishes whole so blocked column-type migrations can run.
         var listEligible = options.PublicationColumnLists && options.ManagePublicationTables && !widenPublications;
         foreach (var table in model.Tables)
         {
             // Only deliberately narrowed tables are listed. A list pins every column in it against
             // ALTER/DROP COLUMN, so a table whose capture set merely reflects the columns its entity
             // happens to map would pay that cost to filter nothing the user asked to filter.
-            yield return listEligible && table.ColumnsNarrowed && !table.RequiresFullReplicaIdentity
+            yield return listEligible && table.ColumnsNarrowed && !NeedsFullReplicaIdentity(model, table)
                 ? new PublicationTableSpec(
                     table.Schema, table.TableName, [.. table.Columns.Select(c => c.ColumnName)])
                 : PublicationTableSpec.WholeTable(table.Schema, table.TableName);
@@ -277,10 +278,14 @@ internal sealed class PostgresSelfConfigurator(
         }
     }
 
+    private static bool NeedsFullReplicaIdentity(WallabyModel model, CapturedTable table)
+        => table.RequiresFullReplicaIdentity
+           || model.FindNonKeyLookupColumns(table.Schema, table.TableName).Count > 0;
+
     private async Task ValidateReplicaIdentityAsync(
         NpgsqlConnection connection, WallabyModel model, List<string> warnings, CancellationToken ct)
     {
-        var required = model.Tables.Where(t => t.RequiresFullReplicaIdentity).ToList();
+        var required = model.Tables.Where(t => NeedsFullReplicaIdentity(model, t)).ToList();
         if (required.Count == 0)
         {
             return;
@@ -340,6 +345,16 @@ internal sealed class PostgresSelfConfigurator(
             var ddl = string.Join(" ", notFull.Select(p =>
                 $"ALTER TABLE {PgExec.QuoteTable(p.Schema, p.Table)} REPLICA IDENTITY FULL;"));
 
+            if (!table.RequiresFullReplicaIdentity)
+            {
+                // Only a fan-out lookup needs it: a warning even when RequireFullReplicaIdentity is set.
+                var fanoutMessage = FanoutIdentityWarning(
+                    table, model.FindNonKeyLookupColumns(table.Schema, table.TableName), notFull, isPartitioned, ddl);
+                warnings.Add(fanoutMessage);
+                logger.ConfigurationWarning(fanoutMessage);
+                continue;
+            }
+
             // A KeyedBy / entity-scoped mapping computes delete-time identity from the entity, so a
             // missing identity means deletes target wrong documents: an error even without the option.
             var strict = options.RequireFullReplicaIdentity || table.RequiresMaterializedEntity;
@@ -375,6 +390,23 @@ internal sealed class PostgresSelfConfigurator(
             warnings.Add(message);
             logger.ConfigurationWarning(message);
         }
+    }
+
+    private static string FanoutIdentityWarning(
+        CapturedTable table, IReadOnlyList<string> lookupColumns,
+        List<(string Schema, string Table, string ReplIdent)> notFull, bool isPartitioned, string ddl)
+    {
+        var state = isPartitioned
+            ? $"has partition(s) {string.Join(", ", notFull.Select(p => $"{p.Schema}.{p.Table}"))} without REPLICA IDENTITY FULL"
+            : $"has REPLICA IDENTITY '{notFull[0].ReplIdent}'";
+        return
+            $"Table {table.QualifiedName} {state}, but a DependsOn fan-out reads its column(s) " +
+            $"{string.Join(", ", lookupColumns)}, which are outside its primary key. A delete, or an update " +
+            "that changes one, does not carry the old value, so the entities that depended on it are not " +
+            $"re-emitted. Run: {ddl}{(isPartitioned ? " New partitions need the same treatment." : "")} " +
+            "Apply it only once every Wallaby node runs 1.6 or later (or after widening the publications): " +
+            "an older node publishes this table with a column list, and under a column list REPLICA " +
+            "IDENTITY FULL makes Postgres reject UPDATE and DELETE on the table.";
     }
 }
 

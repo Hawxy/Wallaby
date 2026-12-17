@@ -258,7 +258,8 @@ ordinary migrations working everywhere else.
 selection still governs materialization and backfill; it just stops being enforced at the server.
 
 Tables that require `REPLICA IDENTITY FULL` (scoped destinations, custom document ids, Marten
-soft-delete documents) and tables whose live replica identity is `FULL` always publish whole rows: a
+soft-delete documents, [dependent tables](/providers/entity-framework-core/#dependent-tables) read
+through a non-key column) and tables whose live replica identity is `FULL` always publish whole rows: a
 column list must cover the table's replica identity, and `FULL` covers every column.
 [External slots](/external-slots) are unaffected - their publications always carry whole tables for
 the third-party consumer.

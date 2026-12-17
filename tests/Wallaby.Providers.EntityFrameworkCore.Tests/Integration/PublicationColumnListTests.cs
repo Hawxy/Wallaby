@@ -290,6 +290,76 @@ public class PublicationColumnListTests(TestModelPostgresFixture pg)
         columns["categories"].ShouldNotBeNull();
     }
 
+    private static WallabyModel CategoriesDependingOnProducts()
+    {
+        using var ctx = TestModelFactory.CreateModelOnlyContext();
+        return EfCoreCaptureModelBuilder.Build(ctx.Model, new CaptureSpec
+        {
+            DeclaredEntities = [typeof(Category)],
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            {
+                [typeof(Category)] = [(Expression<Func<Category, List<Product>>>)(c => c.Products)],
+            },
+        });
+    }
+
+    [Test]
+    public async Task A_dependent_read_through_a_non_key_column_is_never_listed_and_warns()
+    {
+        // products.CategoryId is outside the products key, so a delete carries it only under identity
+        // FULL. The table is told to flip, and so must not be listed even while still 'd'.
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+
+        var result = await CreateConfigurator(names).EnsureConfiguredAsync(
+            CategoriesDependingOnProducts(), CancellationToken.None);
+
+        var columns = await ReadPublicationColumnsAsync(names.Publication);
+        columns["products"].ShouldBeNull();
+        result.Warnings.ShouldContain(w =>
+            w.Contains("public.products") && w.Contains(nameof(Product.CategoryId))
+            && w.Contains("REPLICA IDENTITY FULL") && w.Contains("DependsOn"));
+    }
+
+    [Test]
+    public async Task A_non_key_dependent_lookup_stays_a_warning_when_full_identity_is_required()
+    {
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+        var configurator = new PostgresSelfConfigurator(
+            pg.DataSource,
+            new SelfConfigOptions
+            {
+                SlotName = names.Slot,
+                PublicationName = names.Publication,
+                RequireFullReplicaIdentity = true,
+            },
+            NullLogger.Instance);
+
+        var result = await configurator.EnsureConfiguredAsync(CategoriesDependingOnProducts(), CancellationToken.None);
+
+        result.Warnings.ShouldContain(w => w.Contains("public.products") && w.Contains("DependsOn"));
+    }
+
+    [Test]
+    public async Task A_non_key_dependent_lookup_is_silent_once_the_table_is_full()
+    {
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+        await using var conn = new NpgsqlConnection(pg.ConnectionString);
+        await conn.OpenAsync();
+        await PgExec.ExecuteAsync(conn, "ALTER TABLE public.products REPLICA IDENTITY FULL", default);
+        try
+        {
+            var result = await CreateConfigurator(names).EnsureConfiguredAsync(
+                CategoriesDependingOnProducts(), CancellationToken.None);
+
+            result.Warnings.ShouldNotContain(w => w.Contains("DependsOn"));
+            (await ReadPublicationColumnsAsync(names.Publication))["products"].ShouldBeNull();
+        }
+        finally
+        {
+            await PgExec.ExecuteAsync(conn, "ALTER TABLE public.products REPLICA IDENTITY DEFAULT", default);
+        }
+    }
+
     [Test]
     public async Task Manage_publication_tables_false_leaves_the_publication_untouched()
     {

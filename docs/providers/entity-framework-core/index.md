@@ -95,6 +95,21 @@ If a dependent table isn't also mapped and consumed in its own right, Wallaby on
 [publishes](/configuration#publication-column-lists)) its primary-key and lookup columns, which keeps
 the amount of data sent over the wire down.
 
+A collection navigation usually fans out through a column that isn't part of the dependent table's
+primary key: `DependsOn(c => c.Products)` reads `products.category_id`. A delete, or an update that
+moves the row to another parent, only carries the old value under `REPLICA IDENTITY FULL`, so without
+it the entity that lost the row isn't re-emitted. Self-config warns at startup with the exact DDL
+([apply it in a migration](#replica-identity-in-migrations)), and publishes such a table whole so the
+change is safe to make. Join tables and owned side tables normally key on the foreign key and don't
+need it.
+
+::: warning Upgrading from 1.5 or earlier
+Apply that DDL only once every node runs 1.6 or later, or
+[widen the publications](/operations/external-control#widening-publications-for-schema-migrations)
+first. Older versions publish a dependent-only table with a column list, and Postgres rejects `UPDATE`
+and `DELETE` on a `FULL` table whose column list doesn't cover every column.
+:::
+
 ### Declaring consumed columns
 
 Each mapping can optionally declare which properties its transform consumes, either as the columns
@@ -254,7 +269,8 @@ The registration itself can also live outside `AddWallaby` as a
 
 Some captured tables need `REPLICA IDENTITY FULL` so previous rows appear in the changeset. This is required for
 mappings with a [`ScopedDestination`](/providers/entity-framework-core/multi-tenancy) (deletes must
-carry the scope key) and transforms that project from the change's old values. Self-config detects a
+carry the scope key), transforms that project from the change's old values, and
+[dependent tables](#dependent-tables) read through a column outside their primary key. Self-config detects a
 missing replica identity at startup and logs the exact DDL, apply it through your EF migrations with
 the `MigrationBuilder` helpers:
 
