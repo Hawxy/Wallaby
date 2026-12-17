@@ -174,7 +174,7 @@ public sealed class WallabyBuilder
     public WallabySinkBuilder AddSink(ISink sink)
     {
         ArgumentNullException.ThrowIfNull(sink);
-        var registration = new SinkRegistration { Name = sink.Name, Factory = _ => sink };
+        var registration = new SinkRegistration { Name = sink.Name, Factory = _ => sink, SharedInstance = true };
         _configuration.Sinks.Add(registration);
         return new WallabySinkBuilder(this, registration);
     }

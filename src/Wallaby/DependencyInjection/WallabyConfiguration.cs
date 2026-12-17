@@ -13,6 +13,9 @@ internal sealed class SinkRegistration
     /// <summary>Resolves the sink instance. Settable so Wallaby.Testing can swap in a test double in place.</summary>
     public required Func<IServiceProvider, ISink> Factory { get; set; }
 
+    /// <summary>True when <see cref="Factory"/> hands out one caller-supplied instance instead of creating a sink.</summary>
+    public bool SharedInstance { get; set; }
+
     /// <summary>The entity mappings attached via <c>WithMappings(...)</c>. An empty list is a valid sink.</summary>
     public List<MappingRegistration> Mappings { get; } = [];
 }

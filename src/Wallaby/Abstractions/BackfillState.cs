@@ -66,7 +66,7 @@ public sealed record BackfillState(
     /// <summary>
     /// The sink destinations the current run started with; null when the row predates this column.
     /// A run resumed with a destination outside this set restarts, since that destination missed the
-    /// chunks already delivered.
+    /// chunks already delivered. Completing the run records them as <see cref="CompletedTargets"/>.
     /// </summary>
     internal IReadOnlyList<string>? RunTargets { get; init; }
 

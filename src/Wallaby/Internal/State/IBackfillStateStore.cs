@@ -67,7 +67,7 @@ internal interface IBackfillStateStore
 
     /// <summary>
     /// Record <paramref name="targets"/> as the destinations the table's last completed backfill
-    /// delivered to. The table's state row must exist.
+    /// delivered to, outside a run (a completing run records its own). The table's state row must exist.
     /// </summary>
     Task SetTargetsAsync(string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct);
 

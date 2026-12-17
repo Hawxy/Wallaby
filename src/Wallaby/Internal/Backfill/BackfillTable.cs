@@ -9,8 +9,20 @@ namespace Wallaby.Internal.Backfill;
 /// </summary>
 internal sealed record SinkPurgeTarget(string SinkName, string? Destination, bool Scoped)
 {
-    /// <summary>The target's identity as persisted in backfill state.</summary>
-    public string Key => Scoped ? $"{SinkName}/@scoped" : Destination is null ? SinkName : $"{SinkName}/{Destination}";
+    /// <summary>
+    /// The target's identity as persisted in backfill state. Both names are escaped, so neither a
+    /// <c>/</c> in one nor a destination named like the scoped marker can make two targets share a key.
+    /// </summary>
+    public string Key
+    {
+        get
+        {
+            var sink = Uri.EscapeDataString(SinkName);
+            return Scoped ? $"{sink}/@scoped"
+                : Destination is null ? sink
+                : $"{sink}/{Uri.EscapeDataString(Destination)}";
+        }
+    }
 }
 
 /// <summary>

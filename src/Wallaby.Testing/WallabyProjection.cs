@@ -99,7 +99,9 @@ public static class WallabyProjection
         }
         finally
         {
-            await SinkDisposal.DisposeAllAsync(sinks.Values, NullLogger.Instance);
+            // A registered instance belongs to its owner and may be delivered to again.
+            await SinkDisposal.DisposeAllAsync(
+                registrations.Where(r => !r.SharedInstance).Select(r => sinks[r.Name]), NullLogger.Instance);
         }
     }
 

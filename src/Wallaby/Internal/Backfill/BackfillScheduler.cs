@@ -203,7 +203,6 @@ internal sealed class BackfillScheduler(
                 logger.BackfillScheduled(decision.Action, qualifiedName, table.TransformVersion);
                 await coordinator.BackfillTableAsync(table.Table, ct);
                 await store.ClearFailureAsync(qualifiedName, ct);
-                await store.SetTargetsAsync(qualifiedName, table.TargetKeys, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -252,18 +251,11 @@ internal sealed class BackfillScheduler(
                 continue; // already starting from the beginning, after the purge
             }
 
-            // Requested even when cancelled or mid-run: its documents are about to be removed.
+            // Requested even when cancelled or mid-run, and run this pass even in failure backoff: its
+            // documents are about to be removed.
             await store.RequestAsync(qualifiedName, purge: false, ct);
             logger.BackfillRequestedForSharedPurge(qualifiedName);
-            if (InBackoff(states.GetValueOrDefault(qualifiedName), out var notBefore))
-            {
-                trackRetry(notBefore);
-                plans.Remove(qualifiedName);
-            }
-            else
-            {
-                plans[qualifiedName] = new BackfillDecision(BackfillAction.Fresh, Purge: false);
-            }
+            plans[qualifiedName] = new BackfillDecision(BackfillAction.Fresh, Purge: false);
         }
 
         var purged = new HashSet<string>(StringComparer.Ordinal);
@@ -332,7 +324,9 @@ internal sealed class BackfillScheduler(
         {
             BackfillStatus.Requested => new(BackfillAction.Fresh, state.Purge),
             // A destination added mid-run missed the chunks already delivered, so the run starts over.
-            BackfillStatus.InProgress when currentTargets is not null && state.RunTargets is { } run && !Covers(run, currentTargets)
+            // So does a run with no recorded destinations, which cannot show what it has reached.
+            BackfillStatus.InProgress when currentTargets is { Count: > 0 }
+                && (state.RunTargets is not { } run || !Covers(run, currentTargets))
                 => new(BackfillAction.Fresh, Purge: false),
             // Re-purging mid-run would delete the chunks the run already delivered.
             BackfillStatus.InProgress => new(BackfillAction.Resume, Purge: false),

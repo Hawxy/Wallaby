@@ -83,11 +83,13 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
 
         // Progress owns only progress: transform_version keeps the value the fresh run started with,
         // and a purge mark is never touched. The guard makes the save lose to a concurrent manual
-        // request: the row stays 'Requested' and the scheduler re-runs the table fresh.
+        // request: the row stays 'Requested' and the scheduler re-runs the table fresh. Completing
+        // records the run's destinations as delivered in the same write.
         await using var cmd = new NpgsqlCommand(
             """
             UPDATE wallaby.backfill_state
-            SET status = @s, cursor_json = @c::jsonb, rows_copied = @r, updated_at = now()
+            SET status = @s, cursor_json = @c::jsonb, rows_copied = @r, updated_at = now(),
+                completed_targets = CASE WHEN @s = 'Completed' THEN coalesce(run_targets, completed_targets) ELSE completed_targets END
             WHERE table_qualified = @t AND status <> 'Requested'
             """,
             connection);

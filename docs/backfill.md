@@ -50,7 +50,8 @@ with no version bump. No purge runs for it, since the new destination starts emp
 Destinations are not recorded for backfills that completed on an earlier version. On the first start
 after the upgrade each completed table adopts its current destinations as already filled. A mapping
 added in that same deploy is therefore not backfilled automatically: add it in a later deploy, or bump
-its backfill version.
+its backfill version. A backfill that was still in progress during the upgrade starts over once, since
+the destinations it began with were not recorded.
 :::
 
 ## Manual backfill

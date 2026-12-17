@@ -271,10 +271,22 @@ public class BackfillSchedulerTests
     }
 
     [Test]
-    public void A_run_started_before_destinations_were_stamped_resumes()
+    public void A_run_started_before_destinations_were_stamped_restarts()
     {
         BackfillScheduler.Decide(State(BackfillStatus.InProgress, "v1"), "v1", false, Defaults, ["search/all"])
+            .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: false));
+        BackfillScheduler.Decide(State(BackfillStatus.InProgress, "v1"), "v1", false, Defaults)
             .Action.ShouldBe(BackfillAction.Resume);
+    }
+
+    [Test]
+    public void Target_keys_stay_distinct_when_names_contain_the_separator_or_the_scoped_marker()
+    {
+        new SinkPurgeTarget("search", "eu/products", Scoped: false).Key
+            .ShouldNotBe(new SinkPurgeTarget("search/eu", "products", Scoped: false).Key);
+        new SinkPurgeTarget("search", "@scoped", Scoped: false).Key
+            .ShouldNotBe(new SinkPurgeTarget("search", null, Scoped: true).Key);
+        new SinkPurgeTarget("search", "products", Scoped: false).Key.ShouldBe("search/products");
     }
 
     [Test]
@@ -469,6 +481,26 @@ public class BackfillSchedulerTests
         store.Saved.ShouldBe(["public.products", "public.orders"]);
         store.Failed.ShouldBe(["public.products", "public.orders"]);
         nextRetryAt.ShouldBe(store.NextAttempt);
+    }
+
+    [Test]
+    public async Task A_table_in_backoff_on_a_purged_destination_runs_this_pass()
+    {
+        var store = new RecordingStore(t => t == "public.products"
+            ? Row(t, BackfillStatus.Requested, purge: true)
+            : new BackfillState(
+                t, BackfillStatus.Requested, "v1", RowsCopied: 0, DateTimeOffset.UtcNow,
+                Purge: false, Attempts: 1, NextAttemptAt: DateTimeOffset.UtcNow.AddMinutes(5), LastError: "boom"));
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events) });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(
+            ["request public.orders purge=False", "purge search/all", "save public.products", "save public.orders"]);
     }
 
     [Test]
