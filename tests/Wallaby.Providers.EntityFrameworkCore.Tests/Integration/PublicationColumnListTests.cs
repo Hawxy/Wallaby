@@ -149,9 +149,9 @@ public class PublicationColumnListTests(TestModelPostgresFixture pg)
         var model = EfCoreCaptureModelBuilder.Build(ctx.Model, new CaptureSpec
         {
             DeclaredEntities = [typeof(Product)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Product)] = [(Expression<Func<Product, Category?>>)(p => p.Category)],
+                [typeof(Product)] = [new NavigationDependency((Expression<Func<Product, Category?>>)(p => p.Category))],
             },
         });
 
@@ -296,9 +296,9 @@ public class PublicationColumnListTests(TestModelPostgresFixture pg)
         return EfCoreCaptureModelBuilder.Build(ctx.Model, new CaptureSpec
         {
             DeclaredEntities = [typeof(Category)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Category)] = [(Expression<Func<Category, List<Product>>>)(c => c.Products)],
+                [typeof(Category)] = [new NavigationDependency((Expression<Func<Category, List<Product>>>)(c => c.Products))],
             },
         });
     }

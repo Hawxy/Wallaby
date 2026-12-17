@@ -110,13 +110,13 @@ public class EfCoreCaptureModelBuilderTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(Product)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
                 [typeof(Product)] =
                 [
-                    (Expression<Func<Product, Category?>>)(p => p.Category),
-                    (Expression<Func<Product, Category?>>)(p => p.Category),
-                    (Expression<Func<Product, List<Label>>>)(p => p.Labels),
+                    new NavigationDependency((Expression<Func<Product, Category?>>)(p => p.Category)),
+                    new NavigationDependency((Expression<Func<Product, Category?>>)(p => p.Category)),
+                    new NavigationDependency((Expression<Func<Product, List<Label>>>)(p => p.Labels)),
                 ],
             },
         };

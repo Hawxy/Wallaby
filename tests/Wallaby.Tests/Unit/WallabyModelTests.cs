@@ -66,6 +66,40 @@ public class WallabyModelTests
         model.FindNonKeyLookupColumns("public", "missing").ShouldBeEmpty();
     }
 
+    [Test]
+    public void A_path_start_column_outside_the_key_is_reported()
+    {
+        var customers = Table("customers", ["id"], "id");
+        var orders = Table("orders", ["id"], "id", "customer_id");
+        var notes = Table("notes", ["id"], "id", "order_id");
+        var model = new WallabyModel(
+            [customers, orders, notes],
+            [],
+            dependentPaths:
+            [
+                new DependentPathBinding
+                {
+                    PrimaryTable = customers,
+                    StartTable = notes,
+                    StartColumns = ["order_id"],
+                    Hops = [new DependentPathHop(orders, ["id"], ["customer_id"])],
+                },
+            ]);
+
+        model.HasFanout.ShouldBeTrue();
+        model.FindPathsFromStart("public", "notes").ShouldHaveSingleItem();
+        model.FindPathsFromStart("public", "orders").ShouldBeEmpty();
+        model.FindNonKeyLookupColumns("public", "notes").ShouldBe(["order_id"]);
+        // A hop is only queried here; what it needs as a fan-out source comes from its own binding.
+        model.FindNonKeyLookupColumns("public", "orders").ShouldBeEmpty();
+    }
+
+    [Test]
+    public void A_model_without_bindings_or_paths_has_no_fanout()
+    {
+        new WallabyModel([Table("products", ["id"], "id")]).HasFanout.ShouldBeFalse();
+    }
+
     private static DependentBinding Binding(
         CapturedTable primary, CapturedTable dependent, params (string Dependent, string Primary)[] lookup) => new()
     {

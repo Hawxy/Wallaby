@@ -8,9 +8,9 @@ namespace Wallaby.Providers.EntityFrameworkCore.Internal;
 /// <summary>
 /// Resolves a <see cref="WallabyModel"/> from an EF Core <see cref="IModel"/> and a <see cref="CaptureSpec"/>.
 /// Declared entities fail fast on problems (no PK, owned, view). Per-mapping
-/// <c>DependsOn(...)</c> navigation expressions are resolved through <see cref="DependencyAnalyzer"/>
+/// <c>DependsOn(...)</c> declarations are resolved through <see cref="DependencyAnalyzer"/>
 /// — pulling additional dependent tables into the capture set and emitting the fan-out
-/// <see cref="DependentBinding"/>s the live pipeline uses.
+/// <see cref="DependentBinding"/>s and <see cref="DependentPathBinding"/>s the live pipeline uses.
 /// </summary>
 internal static class EfCoreCaptureModelBuilder
 {
@@ -25,8 +25,8 @@ internal static class EfCoreCaptureModelBuilder
         var warnings = new List<string>();
         var primaries = BuildPrimariesFromDeclared(model, spec, consumedProperties, warnings);
 
-        var (allTables, bindings) = AttachDependents(model, primaries, spec, consumedProperties);
-        return new WallabyModel(allTables, bindings, warnings);
+        var (allTables, bindings, paths) = AttachDependents(primaries, spec, consumedProperties);
+        return new WallabyModel(allTables, bindings, warnings, paths);
     }
 
     private static List<(IEntityType EntityType, CapturedTable Table)> BuildPrimariesFromDeclared(
@@ -102,11 +102,11 @@ internal static class EfCoreCaptureModelBuilder
                 acknowledged.UnionWith(selection.PropertyNames);
             }
         }
-        if (spec.DeclaredDependencies.TryGetValue(clrType, out var expressions))
+        if (spec.DeclaredDependencies.TryGetValue(clrType, out var declarations))
         {
-            foreach (var expression in expressions)
+            foreach (var navigation in declarations.OfType<NavigationDependency>())
             {
-                if (DependencyAnalyzer.TryExtractMemberName(expression) is { } name)
+                if (DependencyAnalyzer.TryExtractMemberName(navigation.Navigation) is { } name)
                 {
                     acknowledged.Add(name);
                 }
@@ -132,8 +132,9 @@ internal static class EfCoreCaptureModelBuilder
         }
     }
 
-    private static (IReadOnlyList<CapturedTable> All, IReadOnlyList<DependentBinding> Bindings) AttachDependents(
-        IModel model, List<(IEntityType EntityType, CapturedTable Table)> primaries, CaptureSpec spec,
+    private static (IReadOnlyList<CapturedTable> All, IReadOnlyList<DependentBinding> Bindings,
+        IReadOnlyList<DependentPathBinding> Paths) AttachDependents(
+        List<(IEntityType EntityType, CapturedTable Table)> primaries, CaptureSpec spec,
         IReadOnlyDictionary<string, IReadOnlySet<string>> consumedProperties)
     {
         // Union of primary + dependent tables, de-duplicated by (schema, table). A table that is both
@@ -142,41 +143,72 @@ internal static class EfCoreCaptureModelBuilder
             p => (p.Table.Schema, p.Table.TableName),
             p => p.Table);
         var bindings = new List<DependentBinding>();
+        var paths = new List<DependentPathBinding>();
 
         foreach (var (entityType, primaryTable) in primaries)
         {
-            if (!spec.DeclaredDependencies.TryGetValue(entityType.ClrType, out var expressions) || expressions.Count == 0)
+            if (!spec.DeclaredDependencies.TryGetValue(entityType.ClrType, out var declarations) || declarations.Count == 0)
             {
                 continue;
             }
 
-            // The same navigation may be declared by several of the entity's mappings (one per sink);
-            // it fans out once. Dedupe by the resolved shape: dependent table + lookup columns.
+            // The same dependency may be declared by several of the entity's mappings (one per sink),
+            // or reached by more than one declaration (a path's last hop and an explicit key
+            // dependency); it fans out once. Dedupe by the resolved shape: table + columns.
             var seen = new HashSet<(string Schema, string Table, string Lookup)>();
-            foreach (var expr in expressions)
+            foreach (var resolved in declarations.Select(d => DependencyAnalyzer.Resolve(entityType, d)))
             {
-                var resolution = DependencyAnalyzer.Analyze(entityType, expr);
-                var depTable = GetOrAddDependentTable(byQualifiedName, resolution.DependentEntityType, consumedProperties);
-                var lookup = string.Join(",", resolution.Lookup.Select(l => $"{l.DependentColumn}>{l.PrimaryColumn}"));
-                if (!seen.Add((depTable.Schema, depTable.TableName, lookup)))
+                foreach (var resolution in resolved.Bindings)
                 {
-                    continue;
+                    var depTable = GetOrAddDependentTable(byQualifiedName, resolution.DependentEntityType, consumedProperties);
+                    var lookup = string.Join(",", resolution.Lookup.Select(l => $"{l.DependentColumn}>{l.PrimaryColumn}"));
+                    if (!seen.Add((depTable.Schema, depTable.TableName, lookup)))
+                    {
+                        continue;
+                    }
+                    foreach (var lookupColumn in resolution.Lookup)
+                    {
+                        EnsureLookupColumnCaptured(entityType, depTable, lookupColumn.DependentColumn);
+                        EnsureLookupColumnCaptured(entityType, primaryTable, lookupColumn.PrimaryColumn);
+                    }
+                    bindings.Add(new DependentBinding
+                    {
+                        PrimaryTable = primaryTable,
+                        DependentTable = depTable,
+                        Lookup = resolution.Lookup,
+                    });
                 }
-                foreach (var lookupColumn in resolution.Lookup)
+
+                foreach (var path in resolved.Paths)
                 {
-                    EnsureLookupColumnCaptured(entityType, depTable, lookupColumn.DependentColumn);
-                    EnsureLookupColumnCaptured(entityType, primaryTable, lookupColumn.PrimaryColumn);
+                    var startTable = GetOrAddDependentTable(byQualifiedName, path.StartEntityType, consumedProperties);
+                    var hops = path.Hops
+                        .Select(h => new DependentPathHop(
+                            GetOrAddDependentTable(byQualifiedName, h.EntityType, consumedProperties),
+                            h.MatchColumns, h.NextColumns))
+                        .ToList();
+                    var shape = string.Join(",", path.StartColumns) + string.Concat(hops.Select(h =>
+                        $"|{h.Table.QualifiedName}:{string.Join(",", h.MatchColumns)}>{string.Join(",", h.NextColumns)}"));
+                    if (!seen.Add((startTable.Schema, startTable.TableName, shape)))
+                    {
+                        continue;
+                    }
+                    foreach (var column in path.StartColumns)
+                    {
+                        EnsureLookupColumnCaptured(entityType, startTable, column);
+                    }
+                    paths.Add(new DependentPathBinding
+                    {
+                        PrimaryTable = primaryTable,
+                        StartTable = startTable,
+                        StartColumns = path.StartColumns,
+                        Hops = hops,
+                    });
                 }
-                bindings.Add(new DependentBinding
-                {
-                    PrimaryTable = primaryTable,
-                    DependentTable = depTable,
-                    Lookup = resolution.Lookup,
-                });
             }
         }
 
-        return (byQualifiedName.Values.ToList(), bindings);
+        return (byQualifiedName.Values.ToList(), bindings, paths);
     }
 
     // A DependsOn fan-out reads its lookup keys from the captured columns. The consumption resolver pins

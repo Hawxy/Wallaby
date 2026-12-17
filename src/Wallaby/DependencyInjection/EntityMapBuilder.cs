@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Wallaby.Abstractions;
 using Wallaby.Providers;
@@ -186,15 +185,15 @@ public sealed class EntityMapBuilder<TEntity> where TEntity : class
     }
 
     /// <summary>
-    /// Declare a dependent navigation via a raw lambda. Provider packages call this from their typed
+    /// Declare a dependency via a raw declaration. Provider packages call this from their typed
     /// <c>DependsOn</c> extensions (e.g. Wallaby.Providers.EntityFrameworkCore's); use those instead of calling
-    /// this directly. The expression is resolved against the storage provider's model at startup.
+    /// this directly. The declaration is resolved against the storage provider's model at startup.
     /// </summary>
     [EditorBrowsable(EditorBrowsableState.Never)]
-    public EntityMapBuilder<TEntity> DependsOnNavigation(LambdaExpression navigation)
+    public EntityMapBuilder<TEntity> DependsOnDeclaration(DependencyDeclaration declaration)
     {
-        ArgumentNullException.ThrowIfNull(navigation);
-        _registration.DeclaredDependencies.Add(navigation);
+        ArgumentNullException.ThrowIfNull(declaration);
+        _registration.DeclaredDependencies.Add(declaration);
         return this;
     }
 

@@ -260,4 +260,38 @@ public sealed class TestDatabase(string connectionString)
         await ctx.SaveChangesAsync();
         return order.Id;
     }
+
+    /// <summary>Create a customer + order with one line per product id; returns the order and customer ids.</summary>
+    public async Task<(int OrderId, int CustomerId)> AddOrderForProductsAsync(string customerName, params int[] productIds)
+    {
+        await using var ctx = NewContext();
+        var customer = new Customer { Name = customerName, Email = $"{customerName}@example.com" };
+        ctx.Customers.Add(customer);
+        await ctx.SaveChangesAsync();
+
+        var order = new Order { CustomerId = customer.Id, CreatedAt = DateTimeOffset.UtcNow };
+        for (var i = 0; i < productIds.Length; i++)
+        {
+            order.Lines.Add(new OrderLine { LineNumber = i + 1, ProductId = productIds[i], Quantity = 1, UnitPrice = 1m });
+        }
+        ctx.Orders.Add(order);
+        await ctx.SaveChangesAsync();
+        return (order.Id, customer.Id);
+    }
+
+    public async Task DeleteOrderLineAsync(int orderId, int lineNumber)
+    {
+        await using var ctx = NewContext();
+        ctx.OrderLines.Remove((await ctx.OrderLines.FindAsync(orderId, lineNumber))!);
+        await ctx.SaveChangesAsync();
+    }
+
+    /// <summary>Delete a product together with every order line naming it, in one transaction.</summary>
+    public async Task DeleteProductWithItsOrderLinesAsync(int productId)
+    {
+        await using var ctx = NewContext();
+        ctx.OrderLines.RemoveRange(await ctx.OrderLines.Where(l => l.ProductId == productId).ToListAsync());
+        ctx.Products.Remove((await ctx.Products.FindAsync(productId))!);
+        await ctx.SaveChangesAsync();
+    }
 }

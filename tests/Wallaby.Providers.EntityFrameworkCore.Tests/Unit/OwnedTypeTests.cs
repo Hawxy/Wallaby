@@ -100,9 +100,9 @@ public class OwnedTypeTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(Supplier)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Supplier)] = [navigation],
+                [typeof(Supplier)] = [new NavigationDependency(navigation)],
             },
         };
 

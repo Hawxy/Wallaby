@@ -40,7 +40,7 @@ public sealed class WallabyTestHarness : IAsyncDisposable
     private readonly Dictionary<string, ISink> _sinks = [];
     private readonly List<EntityMapping> _mappings = [];
     private readonly Dictionary<Type, string?> _backfillTypes = [];
-    private readonly Dictionary<Type, List<LambdaExpression>> _declaredDependencies = [];
+    private readonly Dictionary<Type, List<DependencyDeclaration>> _declaredDependencies = [];
     private readonly Dictionary<Type, List<ColumnSelection>> _columnSelections = [];
     private readonly HashSet<Type> _capturedEntities = [];
     private bool _broadcast;
@@ -231,13 +231,20 @@ public sealed class WallabyTestHarness : IAsyncDisposable
     /// when the capture plan is built.
     /// </summary>
     public WallabyTestHarness DependsOn<TPrimary, TNav>(Expression<Func<TPrimary, TNav>> navigation)
+        => DependsOn<TPrimary>(new NavigationDependency(navigation));
+
+    /// <summary>
+    /// Declare a dependency of <typeparamref name="TPrimary"/> by raw declaration, as the production
+    /// key, reference and path mapping extensions do.
+    /// </summary>
+    public WallabyTestHarness DependsOn<TPrimary>(DependencyDeclaration declaration)
     {
         if (!_declaredDependencies.TryGetValue(typeof(TPrimary), out var list))
         {
             list = [];
             _declaredDependencies[typeof(TPrimary)] = list;
         }
-        list.Add(navigation);
+        list.Add(declaration);
         return this;
     }
 
@@ -292,7 +299,7 @@ public sealed class WallabyTestHarness : IAsyncDisposable
                 Instrumentation);
         }
 
-        _dependentResolver = _model!.DependentBindings.Count > 0
+        _dependentResolver = _model!.HasFanout
             ? new DependentChangeResolver(
                 _dataSource, _model, Instrumentation, MaxFanoutKeysPerTransaction, FanoutChunkSize)
             : null;
@@ -534,7 +541,7 @@ public sealed class WallabyTestHarness : IAsyncDisposable
 
         var declared = _declaredDependencies.ToDictionary(
             kv => kv.Key,
-            kv => (IReadOnlyList<LambdaExpression>)kv.Value);
+            kv => (IReadOnlyList<DependencyDeclaration>)kv.Value);
         var plan = _modelProvider.BuildCapturePlan(new CaptureSpec
         {
             DeclaredEntities = [.. _capturedEntities.Union(_mappings.Select(m => m.EntityClrType))],

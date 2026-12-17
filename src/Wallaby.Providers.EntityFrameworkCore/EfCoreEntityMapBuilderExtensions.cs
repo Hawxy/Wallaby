@@ -9,7 +9,7 @@ using Wallaby.Providers.EntityFrameworkCore.Internal;
 
 namespace Wallaby.Providers.EntityFrameworkCore;
 
-/// <summary>EF Core-typed entity-mapping extensions: transforms and dependent-table declarations.</summary>
+/// <summary>EF Core-typed entity-mapping extensions: transforms, dependencies and column selections.</summary>
 public static class EfCoreEntityMapBuilderExtensions
 {
     /// <summary>Use a transform instance.</summary>
@@ -53,7 +53,84 @@ public static class EfCoreEntityMapBuilderExtensions
         where TEntity : class
     {
         ArgumentNullException.ThrowIfNull(navigation);
-        return map.DependsOnNavigation(navigation);
+        return map.DependsOnDeclaration(new NavigationDependency(navigation));
+    }
+
+    /// <summary>
+    /// Declare that changes to <typeparamref name="TDependent"/> rows should re-emit the entity whose key
+    /// they hold, without a navigation between the two. <paramref name="key"/> selects the property on
+    /// <typeparamref name="TDependent"/> holding this entity's primary key, e.g.
+    /// <c>DependsOnKey((OrderNote n) => n.OrderId)</c>; use <c>EF.Property&lt;T&gt;(n, "OrderId")</c> for a
+    /// shadow property and an anonymous type (<c>n => new { n.A, n.B }</c>) for a composite key, in key
+    /// order. When that property is not part of <typeparamref name="TDependent"/>'s own primary key,
+    /// its table needs <c>REPLICA IDENTITY FULL</c> for deletes to fan out (self-config warns).
+    /// </summary>
+    public static EntityMapBuilder<TEntity> DependsOnKey<TEntity, TDependent>(
+        this EntityMapBuilder<TEntity> map, Expression<Func<TDependent, object?>> key)
+        where TEntity : class
+        where TDependent : class
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return map.DependsOnDeclaration(new KeyColumnDependency(
+            typeof(TDependent), KeyExpression.PropertyNames(key, nameof(DependsOnKey))));
+    }
+
+    /// <summary>
+    /// <see cref="DependsOnKey{TEntity, TDependent}(EntityMapBuilder{TEntity}, Expression{Func{TDependent, object}})"/>
+    /// by EF model property name, in primary-key order.
+    /// </summary>
+    public static EntityMapBuilder<TEntity> DependsOnKey<TEntity, TDependent>(
+        this EntityMapBuilder<TEntity> map, params string[] propertyNames)
+        where TEntity : class
+        where TDependent : class
+        => map.DependsOnDeclaration(new KeyColumnDependency(
+            typeof(TDependent), ValidNames<TDependent>(propertyNames, nameof(DependsOnKey))));
+
+    /// <summary>
+    /// Declare that changes to a <typeparamref name="TDependent"/> row should re-emit the entities that
+    /// reference it, without a navigation between the two. <paramref name="key"/> selects the property on
+    /// this entity holding <typeparamref name="TDependent"/>'s primary key, e.g.
+    /// <c>DependsOnReference&lt;Product, Brand&gt;(p => p.BrandId)</c>. A column that references one of
+    /// several tables can be declared once per table. Index the column: each fan-out looks the entity up
+    /// by it.
+    /// </summary>
+    public static EntityMapBuilder<TEntity> DependsOnReference<TEntity, TDependent>(
+        this EntityMapBuilder<TEntity> map, Expression<Func<TEntity, object?>> key)
+        where TEntity : class
+        where TDependent : class
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return map.DependsOnDeclaration(new ReferenceDependency(
+            typeof(TDependent), KeyExpression.PropertyNames(key, nameof(DependsOnReference))));
+    }
+
+    /// <summary>
+    /// <see cref="DependsOnReference{TEntity, TDependent}(EntityMapBuilder{TEntity}, Expression{Func{TEntity, object}})"/>
+    /// by EF model property name, in the referenced primary-key order.
+    /// </summary>
+    public static EntityMapBuilder<TEntity> DependsOnReference<TEntity, TDependent>(
+        this EntityMapBuilder<TEntity> map, params string[] propertyNames)
+        where TEntity : class
+        where TDependent : class
+        => map.DependsOnDeclaration(new ReferenceDependency(
+            typeof(TDependent), ValidNames<TEntity>(propertyNames, nameof(DependsOnReference))));
+
+    /// <summary>
+    /// Declare that changes to <typeparamref name="TStart"/> rows should re-emit the entities they reach
+    /// through one or more intermediate tables, e.g. an order re-emitted when a product on one of its
+    /// lines changes: <c>DependsOnPath&lt;Order, Product&gt;(p => p.Through&lt;OrderLine&gt;(l => l.ProductId,
+    /// l => l.OrderId))</c>. The last hop must yield this entity's primary key. Every intermediate table
+    /// is captured too, so adding or removing one of its rows re-emits the entities it led to.
+    /// </summary>
+    public static EntityMapBuilder<TEntity> DependsOnPath<TEntity, TStart>(
+        this EntityMapBuilder<TEntity> map, Action<DependencyPathBuilder<TStart>> path)
+        where TEntity : class
+        where TStart : class
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        var builder = new DependencyPathBuilder<TStart>();
+        path(builder);
+        return map.DependsOnDeclaration(builder.Build());
     }
 
     /// <summary>

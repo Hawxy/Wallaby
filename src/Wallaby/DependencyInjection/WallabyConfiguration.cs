@@ -1,4 +1,3 @@
-using System.Linq.Expressions;
 using Npgsql;
 using Wallaby.Abstractions;
 using Wallaby.Internal;
@@ -71,11 +70,11 @@ internal sealed class MappingRegistration
     public bool RequiresMaterializedEntity => HasEntityKeyedId || (HasEntityScopedKey && DestinationSelector is not null);
 
     /// <summary>
-    /// Navigation expressions declared via <c>DependsOn(...)</c>. Each is a single one-hop navigation whose
-    /// target/join table is captured and fans changes out to this entity. Resolved against the storage
+    /// Dependencies declared via <c>DependsOn(...)</c> and its key, reference and path variants: tables
+    /// that are captured and fan their changes out to this entity. Resolved against the storage
     /// provider's model at startup (via <see cref="IWallabyModelProvider.BuildCapturePlan"/>).
     /// </summary>
-    public List<LambdaExpression> DeclaredDependencies { get; } = [];
+    public List<DependencyDeclaration> DeclaredDependencies { get; } = [];
 }
 
 /// <summary>
@@ -171,7 +170,7 @@ internal sealed class WallabyConfiguration
 
     /// <summary>
     /// Build the <see cref="CaptureSpec"/> for one provider: the declared entities, replica-identity flags,
-    /// and <c>DependsOn(...)</c> navigations whose mapping resolved to <paramref name="providerName"/> (per
+    /// and <c>DependsOn(...)</c> declarations whose mapping resolved to <paramref name="providerName"/> (per
     /// <paramref name="affinities"/>).
     /// </summary>
     public CaptureSpec ToCaptureSpec(string providerName, IReadOnlyDictionary<Type, string> affinities)
@@ -181,7 +180,7 @@ internal sealed class WallabyConfiguration
         var requiresFullReplicaIdentity = new HashSet<Type>();
         var requiresMaterializedEntity = new HashSet<Type>();
         var requiresTenantColumn = new HashSet<Type>();
-        var declaredDependencies = new Dictionary<Type, List<LambdaExpression>>();
+        var declaredDependencies = new Dictionary<Type, List<DependencyDeclaration>>();
         var columnSelections = new Dictionary<Type, List<ColumnSelection>>();
         var consumesAll = new HashSet<Type>();
         foreach (var mapping in AllMappings)
@@ -238,7 +237,7 @@ internal sealed class WallabyConfiguration
             RequiresMaterializedEntity = requiresMaterializedEntity,
             RequiresTenantColumn = requiresTenantColumn,
             DeclaredDependencies = declaredDependencies.ToDictionary(
-                d => d.Key, d => (IReadOnlyList<LambdaExpression>)d.Value),
+                d => d.Key, d => (IReadOnlyList<DependencyDeclaration>)d.Value),
             // A mapping without a selection needs every column, so one such mapping keeps its entity at
             // consume-all regardless of what other mappings declare.
             DeclaredColumnSelections = columnSelections

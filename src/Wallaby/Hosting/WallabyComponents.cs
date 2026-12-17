@@ -110,7 +110,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
         var sinks = config.Sinks.ToDictionary(s => s.Name, s => s.Factory(services));
         var backfillStore = new PostgresBackfillStore(dataSource.Source);
         var checkpointsDirect = new PostgresCheckpointStore(dataSource.Source);
-        var dependentResolver = model.DependentBindings.Count > 0
+        var dependentResolver = model.HasFanout
             ? new DependentChangeResolver(
                 dataSource.Source, model, instrumentation, options.Advanced.MaxFanoutKeysPerTransaction,
                 logger: logger)

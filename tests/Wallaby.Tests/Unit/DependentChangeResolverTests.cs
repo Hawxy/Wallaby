@@ -171,6 +171,66 @@ public class DependentChangeResolverTests
         record.Message.ShouldContain("REPLICA IDENTITY");
     }
 
+    [Test]
+    public async Task A_path_start_table_is_a_fanout_source()
+    {
+        await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
+        var resolver = new DependentChangeResolver(dataSource, BuildPathModel());
+
+        resolver.HasBindingFor("public", "products").ShouldBeTrue();
+        // A hop is only queried by this path; it is no source without a binding of its own.
+        resolver.HasBindingFor("public", "order_lines").ShouldBeFalse();
+    }
+
+    [Test]
+    public async Task A_path_whose_start_keys_pass_the_valve_degrades_to_a_whole_table_rebackfill()
+    {
+        await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildPathModel(), instrumentation: null, maxKeysPerTransaction: 3, chunkSize: 100);
+        var chunks = new List<ScopedFanoutSpec>();
+
+        // The valve trips before a chunk of start keys fills, so no hop is ever read.
+        var results = await resolver.ResolveFirstPagesAsync(
+            Changes([.. Enumerable.Range(0, 5).Select(ProductChange)]), pageSize: 100,
+            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+
+        var result = results.ShouldHaveSingleItem();
+        result.RebackfillTable.ShouldNotBeNull();
+        result.RebackfillTable.QualifiedName.ShouldBe("public.orders");
+        chunks.ShouldBeEmpty();
+    }
+
+    private static WallabyModel BuildPathModel()
+    {
+        var orders = Table("orders", "id");
+        var orderLines = Table("order_lines", "order_id", "product_id");
+        var products = Table("products", "id");
+        return new WallabyModel(
+            [orders, orderLines, products],
+            [],
+            dependentPaths:
+            [
+                new DependentPathBinding
+                {
+                    PrimaryTable = orders,
+                    StartTable = products,
+                    StartColumns = ["id"],
+                    Hops = [new DependentPathHop(orderLines, ["product_id"], ["order_id"])],
+                },
+            ]);
+    }
+
+    private static RawChange ProductChange(int id) => new()
+    {
+        RelationId = 0,
+        Schema = "public",
+        TableName = "products",
+        Action = ChangeAction.Update,
+        NewValues = [new RawColumn { ColumnName = "id", Value = id }],
+        OldValues = null,
+    };
+
     private static async IAsyncEnumerable<RawChange> Changes(params RawChange[] changes)
     {
         foreach (var change in changes)

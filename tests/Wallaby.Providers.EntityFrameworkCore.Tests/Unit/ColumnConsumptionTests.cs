@@ -207,9 +207,9 @@ public class ColumnConsumptionTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(Product)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Product)] = [navigation],
+                [typeof(Product)] = [new NavigationDependency(navigation)],
             },
             DeclaredColumnSelections = new Dictionary<Type, IReadOnlyList<ColumnSelection>>
             {
@@ -232,9 +232,9 @@ public class ColumnConsumptionTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(Product)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Product)] = [navigation],
+                [typeof(Product)] = [new NavigationDependency(navigation)],
             },
             DeclaredColumnSelections = new Dictionary<Type, IReadOnlyList<ColumnSelection>>
             {
@@ -257,9 +257,9 @@ public class ColumnConsumptionTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(Product)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Product)] = [navigation],
+                [typeof(Product)] = [new NavigationDependency(navigation)],
             },
         };
 
@@ -277,9 +277,9 @@ public class ColumnConsumptionTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(Product), typeof(Category)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Product)] = [navigation],
+                [typeof(Product)] = [new NavigationDependency(navigation)],
             },
         };
 
