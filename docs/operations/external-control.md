@@ -137,7 +137,7 @@ Semantics:
   in its data.
 - **Unmanaged publications**: (`ManagePublicationTables = false`) are never touched. Clear their lists
   or filters manually before the migration.
-- **Widen while suspended is refused**: a suspension already dropped the managed publications.
+- **Widen while suspended is refused** with a `WallabySuspendedException`: a suspension already dropped the managed publications.
 - **Suspending while widened ends the widening**: the suspension drops the managed publications
   outright, and resume recreates them with their configured narrow lists.
 - Choosing between the two: engine upgrade (slots must not exist) ⇒

@@ -62,6 +62,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
             logger.ModelWarning(warning);
         }
 
+        var sinks = config.Sinks.ToDictionary(s => s.Name, s => s.Factory(services));
         var mappings = new List<EntityMapping>();
         // Backfill state is per table: a table mapped to several sinks appears once, with the composite
         // of its mappings' declared versions as the version key and every mapping's (sink, destination)
@@ -69,23 +70,15 @@ internal sealed class WallabyComponents : IAsyncDisposable
         var backfillByTable = new Dictionary<string, BackfillTableAccumulator>(StringComparer.Ordinal);
         foreach (var sink in config.Sinks)
         {
+            var instance = sinks[sink.Name];
+            SinkDestinations.ValidateDistinct(sink, SinkDestinations.Resolve(instance, destination: null));
             foreach (var registration in sink.Mappings)
             {
                 var captured = model.FindByClrType(registration.EntityClrType)
                     ?? throw new WallabyConfigurationException(
                         $"Mapped entity '{registration.EntityClrType.FullName}' is not captured. Ensure it is declared and mapped to a table.");
 
-                mappings.Add(new EntityMapping
-                {
-                    EntityClrType = registration.EntityClrType,
-                    SinkName = sink.Name,
-                    Destination = registration.Destination,
-                    Transform = registration.TransformFactory!(services),
-                    Sessions = providers.ProviderByMappedType[registration.EntityClrType].Sessions,
-                    DocumentIdSelector = registration.DocumentIdSelector,
-                    ScopeKeySelector = registration.ScopeKeySelector,
-                    DestinationSelector = registration.DestinationSelector,
-                });
+                mappings.Add(CreateMapping(sink.Name, registration, providers, services));
 
                 if (!backfillByTable.TryGetValue(captured.QualifiedName, out var entry))
                 {
@@ -97,7 +90,8 @@ internal sealed class WallabyComponents : IAsyncDisposable
                 }
                 entry.PurgeOnVersionChange |= registration.PurgeOnBackfillVersionChange;
                 entry.Targets.Add(new SinkPurgeTarget(
-                    sink.Name, registration.Destination, registration.DestinationSelector is not null));
+                    sink.Name, SinkDestinations.Resolve(instance, registration.Destination),
+                    registration.DestinationSelector is not null));
             }
         }
         var backfillTables = backfillByTable.Values
@@ -107,10 +101,9 @@ internal sealed class WallabyComponents : IAsyncDisposable
                 v.Targets.Distinct().ToArray()))
             .ToList();
 
-        var sinks = config.Sinks.ToDictionary(s => s.Name, s => s.Factory(services));
         var backfillStore = new PostgresBackfillStore(dataSource.Source);
         var checkpointsDirect = new PostgresCheckpointStore(dataSource.Source);
-        var dependentResolver = model.DependentBindings.Count > 0
+        var dependentResolver = model.HasFanout
             ? new DependentChangeResolver(
                 dataSource.Source, model, instrumentation, options.Advanced.MaxFanoutKeysPerTransaction,
                 logger: logger)
@@ -154,6 +147,21 @@ internal sealed class WallabyComponents : IAsyncDisposable
             BackfillTables = backfillTables,
         };
     }
+
+    /// <summary>The routing rule for one registered mapping, with its transform and enrichment sessions resolved.</summary>
+    public static EntityMapping CreateMapping(
+        string sinkName, MappingRegistration registration, ResolvedProviderSet providers, IServiceProvider services)
+        => new()
+        {
+            EntityClrType = registration.EntityClrType,
+            SinkName = sinkName,
+            Destination = registration.Destination,
+            Transform = registration.TransformFactory!(services),
+            Sessions = providers.ProviderByMappedType[registration.EntityClrType].Sessions,
+            DocumentIdSelector = registration.DocumentIdSelector,
+            ScopeKeySelector = registration.ScopeKeySelector,
+            DestinationSelector = registration.DestinationSelector,
+        };
 
     /// <summary>Sinks are materialized once per host, so they are disposed here rather than per leader session.</summary>
     public ValueTask DisposeAsync() => SinkDisposal.DisposeAllAsync(Sinks.Values, Logger);

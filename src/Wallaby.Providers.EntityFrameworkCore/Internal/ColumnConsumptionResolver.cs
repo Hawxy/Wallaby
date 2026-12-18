@@ -135,25 +135,34 @@ internal static class ColumnConsumptionResolver
         return effective;
     }
 
-    // DependsOn fan-out reads its lookup keys from captured columns on both sides of the navigation, so
+    // DependsOn fan-out reads its lookup keys from captured columns on both sides of the dependency, so
     // those properties are pinned into every effective set the way primary keys are.
     private static Dictionary<IEntityType, HashSet<string>> ResolveLookupProperties(IModel model, CaptureSpec spec)
     {
         var byType = new Dictionary<IEntityType, HashSet<string>>();
-        foreach (var (clrType, expressions) in spec.DeclaredDependencies)
+        foreach (var (clrType, declarations) in spec.DeclaredDependencies)
         {
             // A missing entity type fails later, in the model builder, with its own error.
             if (model.FindEntityType(clrType) is not { } entityType)
             {
                 continue;
             }
-            foreach (var expression in expressions)
+            foreach (var declaration in declarations)
             {
-                var resolution = DependencyAnalyzer.Analyze(entityType, expression);
-                foreach (var lookup in resolution.Lookup)
+                var resolved = DependencyAnalyzer.Resolve(entityType, declaration);
+                foreach (var lookup in resolved.Binding.Lookup)
                 {
                     AddByColumnName(byType, entityType, lookup.PrimaryColumn);
-                    AddByColumnName(byType, resolution.DependentEntityType, lookup.DependentColumn);
+                    AddByColumnName(byType, resolved.Binding.DependentEntityType, lookup.DependentColumn);
+                }
+                // Each hop is also the start of a shorter path (or the last hop's lookup), so the
+                // start columns cover every column a path reads from a changed row.
+                foreach (var path in resolved.Paths)
+                {
+                    foreach (var column in path.StartColumns)
+                    {
+                        AddByColumnName(byType, path.StartEntityType, column);
+                    }
                 }
             }
         }

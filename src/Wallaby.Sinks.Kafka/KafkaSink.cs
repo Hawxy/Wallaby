@@ -23,7 +23,7 @@ namespace Wallaby.Sinks.Kafka;
 /// message's delivery report has succeeded — consumers deduplicate replays by the
 /// <c>wallaby.idempotency-key</c> header (or let compaction absorb them).
 /// </summary>
-public sealed class KafkaSink : ISink, ISinkInitializer, IAsyncDisposable
+public sealed class KafkaSink : ISink, ISinkDefaultDestination, ISinkInitializer, IAsyncDisposable
 {
     private static readonly TimeSpan MaxRequestTimeout = TimeSpan.FromSeconds(30);
 
@@ -131,6 +131,8 @@ public sealed class KafkaSink : ISink, ISinkInitializer, IAsyncDisposable
                 throw new NotSupportedException($"Compression type '{compression}' is not supported by the Kafka sink.");
         }
     }
+
+    string? ISinkDefaultDestination.DefaultDestination => _options.DefaultTopic;
 
     /// <inheritdoc />
     public string Name { get; }

@@ -1,5 +1,3 @@
-using System.Linq.Expressions;
-
 namespace Wallaby.Providers;
 
 /// <summary>
@@ -31,13 +29,12 @@ public sealed class CaptureSpec
     public IReadOnlySet<Type> RequiresTenantColumn { get; init; } = new HashSet<Type>();
 
     /// <summary>
-    /// Per-primary-entity navigation expressions declared via <c>DependsOn(...)</c>. Each entry's key
-    /// is the primary CLR type; the values are <c>Expression&lt;Func&lt;TEntity, TNav&gt;&gt;</c> lambdas
-    /// the storage provider resolves against its model at startup to produce dependent-table captures
-    /// and fan-out bindings.
+    /// Per-primary-entity dependencies declared via <c>DependsOn(...)</c> and its key, reference and path
+    /// variants. Each entry's key is the primary CLR type; the storage provider resolves the values
+    /// against its model at startup to produce dependent-table captures and fan-out bindings.
     /// </summary>
-    public IReadOnlyDictionary<Type, IReadOnlyList<LambdaExpression>> DeclaredDependencies { get; init; }
-        = new Dictionary<Type, IReadOnlyList<LambdaExpression>>();
+    public IReadOnlyDictionary<Type, IReadOnlyList<DependencyDeclaration>> DeclaredDependencies { get; init; }
+        = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>();
 
     /// <summary>
     /// Per-entity column selections declared via provider mapping extensions (e.g. EF Core's

@@ -398,14 +398,15 @@ public sealed class WallabyInstrumentation : IDisposable
 
     // ---- transform ----
 
-    internal void RecordTransformDuration(string entity, string sink, long startTimestamp)
+    internal void RecordTransformDuration(string entity, string sink, string destination, long startTimestamp)
     {
         if (_transformDuration.Enabled)
         {
-            // Tagged by sink too: an entity mapped to several sinks runs one transform per mapping, and
-            // their durations must stay distinguishable.
+            // Tagged by sink and destination too: an entity runs one transform per mapping, and their
+            // durations must stay distinguishable.
             _transformDuration.Record(
-                ElapsedSeconds(startTimestamp), new TagList { { EntityTag, entity }, { SinkTag, sink } });
+                ElapsedSeconds(startTimestamp),
+                new TagList { { EntityTag, entity }, { SinkTag, sink }, { DestinationTag, destination } });
         }
     }
 

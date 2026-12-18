@@ -25,9 +25,9 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         return EfCoreCaptureModelBuilder.Build(ctx.Model, new CaptureSpec
         {
             DeclaredEntities = [typeof(Category), typeof(Product), typeof(Customer), typeof(Order), typeof(OrderLine), typeof(Label)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(Product)] = [labels],
+                [typeof(Product)] = [new NavigationDependency(labels)],
             },
         });
     }

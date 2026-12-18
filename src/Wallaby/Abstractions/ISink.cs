@@ -101,6 +101,16 @@ public interface ISinkInitializer
 }
 
 /// <summary>
+/// Optional capability: a sink with a default destination, used when a mapping names none. Lets Wallaby
+/// treat a mapping without <c>ToDestination(...)</c> and one naming the default as the same destination.
+/// </summary>
+public interface ISinkDefaultDestination
+{
+    /// <summary>The destination a record without one is delivered to, or null when none is configured.</summary>
+    string? DefaultDestination { get; }
+}
+
+/// <summary>
 /// Identifies what a purge removes: everything the sink holds at one mapping's destination.
 /// </summary>
 /// <param name="TableSchema">Schema of the source table about to be backfilled.</param>

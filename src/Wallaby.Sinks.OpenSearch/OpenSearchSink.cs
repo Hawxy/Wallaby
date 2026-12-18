@@ -13,7 +13,7 @@ namespace Wallaby.Sinks.OpenSearch;
 /// indexes are not created or configured by the sink: they auto-create on first write unless pre-created
 /// with explicit settings/mappings. A purge empties an index with <c>_delete_by_query</c>.
 /// </summary>
-public sealed class OpenSearchSink : ISink, ISinkPurger, IDisposable
+public sealed class OpenSearchSink : ISink, ISinkDefaultDestination, ISinkPurger, IDisposable
 {
     private readonly OpenSearchSinkOptions _options;
     private readonly ConnectionSettings _settings;
@@ -49,6 +49,8 @@ public sealed class OpenSearchSink : ISink, ISinkPurger, IDisposable
         }
         return settings;
     }
+
+    string? ISinkDefaultDestination.DefaultDestination => _options.DefaultIndex;
 
     /// <inheritdoc />
     public string Name { get; }

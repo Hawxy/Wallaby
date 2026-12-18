@@ -85,6 +85,25 @@ public sealed class MySink : ISink, ISinkInitializer
 whenever a standby takes over leadership. Make it idempotent. If it throws, the leader session is retried
 (the pipeline won't stream into an unconfigured sink).
 
+## Default destination
+
+If your sink falls back to a configured destination when a mapping names none, expose it with
+`ISinkDefaultDestination`:
+
+```csharp
+public sealed class MySink : ISink, ISinkDefaultDestination
+{
+    public string? DefaultDestination => _options.DefaultIndex;
+}
+```
+
+Wallaby then treats a mapping without `ToDestination(...)` and one naming the default as the same
+destination. That matters when an entity has
+[several mappings on the sink](/mappings#several-mappings-of-one-entity): two that would land on the
+same destination are rejected at startup, and the destination is purged once, not once per spelling.
+Without the capability, a mapping with no destination is only compared against other mappings with
+none.
+
 ## Purging
 
 To support [purge-then-backfill](/backfill#purging-before-a-backfill) (emptying a destination so a

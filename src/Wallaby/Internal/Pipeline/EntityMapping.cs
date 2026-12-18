@@ -34,6 +34,10 @@ internal sealed record EntityMapping
     /// <summary>Optional destination computed from the scope key; falls back to <see cref="Destination"/>.</summary>
     public Func<object?, string?>? DestinationSelector { get; init; }
 
+    /// <summary>The destination as a bounded metric tag: the fixed name, or a placeholder when defaulted or scoped.</summary>
+    public string DestinationTag
+        => DestinationSelector is not null ? "(scoped)" : Destination ?? "(default)";
+
     public string GetDocumentId(ChangeEvent change)
         => DocumentIdSelector?.Invoke(change) ?? change.Key.ToString();
 

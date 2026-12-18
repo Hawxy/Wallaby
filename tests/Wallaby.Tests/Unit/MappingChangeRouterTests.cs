@@ -57,6 +57,22 @@ public class MappingChangeRouterTests
     }
 
     [Test]
+    public async Task Two_mappings_of_an_entity_on_one_sink_route_a_record_per_destination()
+    {
+        var mapping = TestChanges.Mapping(typeof(Doc), new RecordingTransform(), new FakeSessionProvider());
+        var router = new MappingChangeRouter([mapping, mapping with { Destination = "other" }]);
+
+        var routed = await router.RouteAsync(
+            [Change(ChangeAction.Insert, 1), Change(ChangeAction.Delete, 2)], CancellationToken.None);
+
+        routed.Select(r => (r.SinkName, r.Record.Destination, r.Record.IsDeletion)).ShouldBe(
+        [
+            ("sink", "dest", false), ("sink", "dest", true),
+            ("sink", "other", false), ("sink", "other", true),
+        ]);
+    }
+
+    [Test]
     public async Task Byte_array_keys_collapse_by_content()
     {
         var routed = await Router().RouteAsync(

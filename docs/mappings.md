@@ -18,8 +18,8 @@ sink.Map<Product>()
 A mapping's core components:
 
 - **Entity**: `Map<T>()` declares the backing table for capture *and* routes its changes to the
-  enclosing sink. The same entity may be mapped under several sinks as each
-  mapping runs its own transform.
+  enclosing sink. The same entity may be mapped several times, under one sink or several, as each
+  mapping runs its own transform. See [below](#several-mappings-of-one-entity).
 - **Destination**: `ToDestination(...)` names where documents land within the sink: a search index,
   a table, an endpoint route - whatever the sink maps it to.
 - **Transform**: `UsingTransform(...)` specifies how a batch of entity changes into the destination documents.
@@ -79,6 +79,30 @@ Apply it by type:
 
 For a mapping that needs constructor arguments, pass an instance directly:
 `sink.Apply(new ProductSearchMapping(indexName))`.
+
+## Several mappings of one entity
+
+An entity can be mapped more than once, providing each mapping with its own transform.
+If mapped multiple times on the same sink, each mapping needs its own destination:
+
+```csharp
+sink.Map<Product>()
+    .ToDestination("products")
+    .UsingTransform(/* the product document */);
+
+sink.Map<Product>()
+    .ToDestination("search")
+    .UsingTransform(/* a slimmer document for the shared search index */);
+```
+
+Wallaby rejects two mappings of one entity that end up on the same destination of a sink, since they
+would overwrite each other's documents. A mapping without `ToDestination(...)` counts as the sink's
+default destination, and a [`ScopedDestination`](#per-row-scoping) can only be used when it is the
+entity's single mapping on that sink.
+
+The mappings share the table's [backfill](/backfill): a version change on any one of them re-snapshots
+the table and re-delivers to all of them. Adding a mapping to an already-backfilled table
+[backfills it again](/backfill#new-destinations) to fill the new destination.
 
 ## Internals
 

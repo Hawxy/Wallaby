@@ -25,6 +25,8 @@ internal sealed record FanoutResult(
 /// distinct lookup values seen across the transaction into a single keyset-paginated query (no N+1), and
 /// reads only the <em>first page</em> inline; any remainder is offloaded to the fan-out queue as scoped
 /// backfill jobs, keeping the trigger transaction's synchronous work (and its acknowledgement) bounded.
+/// A <see cref="DependentPathBinding"/> first follows its hops from the changed rows' start keys to
+/// primary keys (<see cref="DependentPathReader"/>), which then take the same route.
 /// A set wider than <paramref name="chunkSize"/> is offloaded in chunk jobs <em>as it accumulates</em>,
 /// so memory stays flat regardless of how many keys the transaction touches; past
 /// <paramref name="maxKeysPerTransaction"/> the binding degrades to a whole-table re-snapshot.
@@ -39,6 +41,10 @@ internal sealed class DependentChangeResolver(
     // Dependent tables already logged for an update whose old tuple couldn't supply the lookup.
     private readonly HashSet<string> _oldLookupLogged = [];
 
+    private readonly Dictionary<DependentBinding, string[]> _dependentColumns = model.DependentBindings
+        .Distinct()
+        .ToDictionary(b => b, b => b.Lookup.Select(l => l.DependentColumn).ToArray());
+
     // The Seen set is cleared once it reaches this many entries, so dedup memory stays bounded on a
     // wide fan-out. A key recurring across clearing windows yields overlapping chunk jobs, which
     // re-upsert the same rows; TotalKeys therefore counts approximate distinct keys.
@@ -46,33 +52,41 @@ internal sealed class DependentChangeResolver(
 
     /// <summary>Whether a change to the given table can trigger any dependent fan-out.</summary>
     public bool HasBindingFor(string schema, string tableName)
-        => model.FindBindingsForDependent(schema, tableName).Count > 0;
+        => model.FindBindingsForDependent(schema, tableName).Count > 0
+           || model.FindPathsFromStart(schema, tableName).Count > 0;
 
     public async Task<IReadOnlyList<FanoutResult>> ResolveFirstPagesAsync(
         IAsyncEnumerable<RawChange> changes, int pageSize,
         Func<ScopedFanoutSpec, CancellationToken, Task>? enqueueTail, CancellationToken ct)
     {
-        if (model.DependentBindings.Count == 0)
+        if (!model.HasFanout)
         {
             return [];
         }
 
+        // One connection shared by every hop read and first-page read, opened on first use: a
+        // transaction whose every binding overflowed reads nothing inline.
+        await using var connection = new LazyConnection(dataSource);
+
         // Group distinct lookup tuples per binding across the whole transaction so each binding resolves
         // with one consolidated query instead of one query per triggering change. Consuming the changes as
         // a stream (and flushing full chunks to the queue as they fill) keeps memory flat even for a
-        // spilled (streamed) transaction touching millions of keys.
+        // spilled (streamed) transaction touching millions of keys. The list holds every accumulator
+        // (bindings and paths) in first-use order.
+        List<BindingAccumulator>? accumulators = null;
         Dictionary<DependentBinding, BindingAccumulator>? perBinding = null;
+        Dictionary<DependentPathBinding, PathStartKeys>? perPath = null;
         var chunksEnqueued = 0;
 
-        async ValueTask AcceptAsync(DependentBinding binding, object?[] values, RawChange change)
+        BindingAccumulator NewAccumulator(CapturedTable primaryTable, string[] primaryColumns, CapturedTable sourceTable)
         {
-            perBinding ??= [];
-            if (!perBinding.TryGetValue(binding, out var acc))
-            {
-                acc = new BindingAccumulator();
-                perBinding[binding] = acc;
-            }
+            var acc = new BindingAccumulator(primaryTable, primaryColumns, sourceTable);
+            (accumulators ??= []).Add(acc);
+            return acc;
+        }
 
+        async ValueTask AcceptAsync(BindingAccumulator acc, object?[] values, RawChange change)
+        {
             if (acc.Overflowed)
             {
                 return;
@@ -97,7 +111,7 @@ internal sealed class DependentChangeResolver(
                     // redelivered transaction re-derives identical chunks and the queue coalesces
                     // them by lookup hash.
                     await enqueueTail(
-                        new ScopedFanoutSpec(binding.PrimaryTable, LookupColumns(binding), [.. acc.Tuples]), ct);
+                        new ScopedFanoutSpec(acc.PrimaryTable, acc.PrimaryColumns, [.. acc.Tuples]), ct);
                     chunksEnqueued++;
                     acc.FlushChunk(_seenLimit);
                 }
@@ -105,10 +119,62 @@ internal sealed class DependentChangeResolver(
             acc.Representative = change;
         }
 
+        // Follows the buffered start keys through the path's hops; the primary keys they reach are
+        // accepted like any binding's lookup values.
+        async ValueTask ResolvePathAsync(DependentPathBinding path, PathStartKeys start)
+        {
+            var acc = start.Accumulator;
+            object?[][] keys = [.. start.Keys];
+            start.Keys.Clear();
+            var open = await connection.OpenAsync(ct);
+            await foreach (var key in DependentPathReader.ResolveAsync(open, path, keys, chunkSize, ct))
+            {
+                if (acc.Overflowed)
+                {
+                    break;
+                }
+                await AcceptAsync(acc, key, start.Representative);
+            }
+        }
+
+        async ValueTask AcceptStartAsync(DependentPathBinding path, object?[] keys, RawChange change)
+        {
+            perPath ??= [];
+            if (!perPath.TryGetValue(path, out var start))
+            {
+                perPath[path] = start = new PathStartKeys(NewAccumulator(
+                    path.PrimaryTable, [.. path.PrimaryTable.PrimaryKey.Select(c => c.ColumnName)], path.StartTable));
+            }
+
+            var acc = start.Accumulator;
+            if (acc.Overflowed)
+            {
+                return;
+            }
+
+            start.Representative = change;
+            if (!start.Keys.Add(keys))
+            {
+                return;
+            }
+            if (++start.TotalKeys > maxKeysPerTransaction)
+            {
+                // As for a binding: the transaction has effectively rewritten the start table.
+                acc.Overflow();
+                start.Keys.Clear();
+                return;
+            }
+            if (start.Keys.Count >= chunkSize)
+            {
+                await ResolvePathAsync(path, start);
+            }
+        }
+
         await foreach (var change in changes.WithCancellation(ct))
         {
             var bindings = model.FindBindingsForDependent(change.Schema, change.TableName);
-            if (bindings.Count == 0)
+            var paths = model.FindPathsFromStart(change.Schema, change.TableName);
+            if (bindings.Count == 0 && paths.Count == 0)
             {
                 continue;
             }
@@ -124,118 +190,128 @@ internal sealed class DependentChangeResolver(
             Dictionary<string, RawColumn>? oldByName = null;
             foreach (var binding in bindings)
             {
-                var matched = TryExtractLookup(sourceByName, binding, out var values);
-                if (matched)
-                {
-                    await AcceptAsync(binding, values, change);
-                }
-
-                // An update that re-points the lookup affects two primary scopes: the row's new lookup
-                // value and the one it left behind. Without the old tuple's value the departed scope
-                // keeps its stale copy; observing it requires REPLICA IDENTITY FULL on the dependent
-                // table (the default identity sends no old tuple for a non-key change).
-                if (change.Action != ChangeAction.Update)
+                ExtractLookups(
+                    change, sourceByName, ref oldByName, _dependentColumns[binding], out var values, out var departed);
+                if (values is null && departed is null)
                 {
                     continue;
                 }
-                if (change.OldValues is { Count: > 0 } oldValuesSource)
+
+                perBinding ??= [];
+                if (!perBinding.TryGetValue(binding, out var acc))
                 {
-                    oldByName ??= IndexColumns(oldValuesSource);
-                    if (TryExtractLookup(oldByName, binding, out var oldValues))
-                    {
-                        if (!matched || !LookupTupleComparer.Instance.Equals(values, oldValues))
-                        {
-                            await AcceptAsync(binding, oldValues, change);
-                        }
-                        continue;
-                    }
+                    perBinding[binding] = acc = NewAccumulator(
+                        binding.PrimaryTable, LookupColumns(binding), binding.DependentTable);
                 }
-                LogOldLookupUnavailable(change);
+                if (values is not null)
+                {
+                    await AcceptAsync(acc, values, change);
+                }
+                if (departed is not null)
+                {
+                    await AcceptAsync(acc, departed, change);
+                }
+            }
+
+            foreach (var path in paths)
+            {
+                ExtractLookups(change, sourceByName, ref oldByName, path.StartColumns, out var keys, out var departed);
+                if (keys is not null)
+                {
+                    await AcceptStartAsync(path, keys, change);
+                }
+                if (departed is not null)
+                {
+                    await AcceptStartAsync(path, departed, change);
+                }
             }
         }
 
-        if (perBinding is null)
+        if (perPath is not null)
+        {
+            foreach (var (path, start) in perPath)
+            {
+                if (start.Keys.Count > 0 && !start.Accumulator.Overflowed)
+                {
+                    await ResolvePathAsync(path, start);
+                }
+            }
+        }
+
+        if (accumulators is null)
         {
             return [];
         }
 
-        var results = new List<FanoutResult>(perBinding.Count);
+        var results = new List<FanoutResult>(accumulators.Count);
         using var activity = _instr.StartDependentResolve();
         var totalSynthetic = 0;
         var offloaded = 0;
 
-        // One connection shared across every binding's first-page read, opened on the first read: a
-        // transaction whose every binding overflowed reads nothing inline.
-        NpgsqlConnection? connection = null;
-        try
+        foreach (var acc in accumulators)
         {
-            foreach (var (binding, acc) in perBinding)
+            if (acc.Overflowed)
             {
-                if (acc.Overflowed)
+                // No inline page: the whole table is about to be scanned anyway.
+                activity?.AddEvent(new ActivityEvent("fanout.overflowed", tags: new ActivityTagsCollection
                 {
-                    // No inline page: the whole table is about to be scanned anyway.
-                    activity?.AddEvent(new ActivityEvent("fanout.overflowed", tags: new ActivityTagsCollection
-                    {
-                        [WallabyInstrumentation.TableTag] = binding.PrimaryTable.QualifiedName,
-                        ["wallaby.fanout.key.cap"] = maxKeysPerTransaction,
-                    }));
-                    results.Add(new FanoutResult([], binding.PrimaryTable));
-                    continue;
-                }
-
-                if (acc.Flushed)
-                {
-                    // The scope is already streaming to the queue in chunk jobs; flush the final partial
-                    // one and skip the inline page: a page over just the residual tuples would be an
-                    // arbitrary slice of a scope the queue is delivering anyway.
-                    if (acc.Tuples.Count > 0 && enqueueTail is not null)
-                    {
-                        await enqueueTail(
-                            new ScopedFanoutSpec(binding.PrimaryTable, LookupColumns(binding), [.. acc.Tuples]), ct);
-                        chunksEnqueued++;
-                    }
-                    offloaded++;
-                    activity?.AddEvent(new ActivityEvent("fanout.offloaded", tags: new ActivityTagsCollection
-                    {
-                        [WallabyInstrumentation.TableTag] = binding.PrimaryTable.QualifiedName,
-                    }));
-                    continue;
-                }
-
-                connection ??= await dataSource.OpenConnectionAsync(ct);
-                var columns = LookupColumns(binding);
-                var filters = KeysetFilter.ForLookup(columns, acc.Tuples);
-                var pager = new KeysetPager(binding.PrimaryTable, filters[0]);
-                var chunk = await pager.ReadChunkAsync(connection, cursor: null, pageSize, ct);
-
-                var page = ToSyntheticUpdates(chunk.Rows, acc.Representative);
-                totalSynthetic += page.Count;
-                _instr.RecordDependentSynthetic(binding.DependentTable.QualifiedName, page.Count);
-
-                // A multi-filter lookup must offload even when the first filter's page ran dry: the later
-                // filters' rows were never scanned inline.
-                if (chunk.HasMore || filters.Count > 1)
-                {
-                    offloaded++;
-                    activity?.AddEvent(new ActivityEvent("fanout.offloaded", tags: new ActivityTagsCollection
-                    {
-                        [WallabyInstrumentation.TableTag] = binding.PrimaryTable.QualifiedName,
-                    }));
-                    if (enqueueTail is not null)
-                    {
-                        await enqueueTail(new ScopedFanoutSpec(binding.PrimaryTable, columns, acc.Tuples), ct);
-                        chunksEnqueued++;
-                    }
-                }
-                results.Add(new FanoutResult(page));
+                    [WallabyInstrumentation.TableTag] = acc.PrimaryTable.QualifiedName,
+                    ["wallaby.fanout.key.cap"] = maxKeysPerTransaction,
+                }));
+                results.Add(new FanoutResult([], acc.PrimaryTable));
+                continue;
             }
-        }
-        finally
-        {
-            if (connection is not null)
+
+            if (acc.Flushed)
             {
-                await connection.DisposeAsync();
+                // The scope is already streaming to the queue in chunk jobs; flush the final partial
+                // one and skip the inline page: a page over just the residual tuples would be an
+                // arbitrary slice of a scope the queue is delivering anyway.
+                if (acc.Tuples.Count > 0 && enqueueTail is not null)
+                {
+                    await enqueueTail(
+                        new ScopedFanoutSpec(acc.PrimaryTable, acc.PrimaryColumns, [.. acc.Tuples]), ct);
+                    chunksEnqueued++;
+                }
+                offloaded++;
+                activity?.AddEvent(new ActivityEvent("fanout.offloaded", tags: new ActivityTagsCollection
+                {
+                    [WallabyInstrumentation.TableTag] = acc.PrimaryTable.QualifiedName,
+                }));
+                continue;
             }
+
+            if (acc.Tuples.Count == 0)
+            {
+                // A path whose start keys led to no primary rows.
+                continue;
+            }
+
+            var columns = acc.PrimaryColumns;
+            var filters = KeysetFilter.ForLookup(columns, acc.Tuples);
+            var pager = new KeysetPager(acc.PrimaryTable, filters[0]);
+            var chunk = await pager.ReadChunkAsync(await connection.OpenAsync(ct), cursor: null, pageSize, ct);
+
+            var page = ToSyntheticUpdates(chunk.Rows, acc.Representative);
+            totalSynthetic += page.Count;
+            _instr.RecordDependentSynthetic(acc.SourceTable.QualifiedName, page.Count);
+
+            // A multi-filter lookup must offload even when the first filter's page ran dry: the later
+            // filters' rows were never scanned inline.
+            if (chunk.HasMore || filters.Count > 1)
+            {
+                offloaded++;
+                activity?.AddEvent(new ActivityEvent("fanout.offloaded", tags: new ActivityTagsCollection
+                {
+                    [WallabyInstrumentation.TableTag] = acc.PrimaryTable.QualifiedName,
+                }));
+                if (enqueueTail is not null)
+                {
+                    await enqueueTail(new ScopedFanoutSpec(acc.PrimaryTable, columns, acc.Tuples), ct);
+                    chunksEnqueued++;
+                }
+            }
+            results.Add(new FanoutResult(page));
         }
 
         activity?.SetTag("wallaby.dependent.count", totalSynthetic);
@@ -292,13 +368,45 @@ internal sealed class DependentChangeResolver(
         return byName;
     }
 
-    private static bool TryExtractLookup(
-        Dictionary<string, RawColumn> source, DependentBinding binding, out object?[] values)
+    // The lookup values a change carries for the columns: the row's own, and for an update the ones it
+    // left behind when they differ.
+    private void ExtractLookups(
+        RawChange change, Dictionary<string, RawColumn> source, ref Dictionary<string, RawColumn>? oldByName,
+        IReadOnlyList<string> columns, out object?[]? values, out object?[]? departed)
     {
-        values = new object?[binding.Lookup.Count];
-        for (var i = 0; i < binding.Lookup.Count; i++)
+        values = TryExtractLookup(source, columns, out var current) ? current : null;
+        departed = null;
+
+        // An update that re-points the lookup affects two primary scopes: the row's new lookup
+        // value and the one it left behind. Without the old tuple's value the departed scope
+        // keeps its stale copy; observing it requires REPLICA IDENTITY FULL on the dependent
+        // table (the default identity sends no old tuple for a non-key change).
+        if (change.Action != ChangeAction.Update)
         {
-            if (!source.TryGetValue(binding.Lookup[i].DependentColumn, out var column) || column.IsUnchangedToast)
+            return;
+        }
+        if (change.OldValues is { Count: > 0 } oldValuesSource)
+        {
+            oldByName ??= IndexColumns(oldValuesSource);
+            if (TryExtractLookup(oldByName, columns, out var oldValues))
+            {
+                if (values is null || !LookupTupleComparer.Instance.Equals(values, oldValues))
+                {
+                    departed = oldValues;
+                }
+                return;
+            }
+        }
+        LogOldLookupUnavailable(change);
+    }
+
+    private static bool TryExtractLookup(
+        Dictionary<string, RawColumn> source, IReadOnlyList<string> columns, out object?[] values)
+    {
+        values = new object?[columns.Count];
+        for (var i = 0; i < columns.Count; i++)
+        {
+            if (!source.TryGetValue(columns[i], out var column) || column.IsUnchangedToast)
             {
                 return false;
             }
@@ -307,8 +415,39 @@ internal sealed class DependentChangeResolver(
         return true;
     }
 
-    private sealed class BindingAccumulator
+    // The distinct start keys of one path binding not yet followed through its hops.
+    private sealed class PathStartKeys(BindingAccumulator accumulator)
     {
+        public BindingAccumulator Accumulator { get; } = accumulator;
+        public HashSet<object?[]> Keys { get; } = new(LookupTupleComparer.Instance);
+        public RawChange Representative { get; set; } = null!;
+
+        /// <summary>Approximate distinct start keys seen this transaction.</summary>
+        public int TotalKeys { get; set; }
+    }
+
+    private sealed class LazyConnection(NpgsqlDataSource dataSource) : IAsyncDisposable
+    {
+        private NpgsqlConnection? _connection;
+
+        public async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
+            => _connection ??= await dataSource.OpenConnectionAsync(ct);
+
+        public ValueTask DisposeAsync() => _connection?.DisposeAsync() ?? ValueTask.CompletedTask;
+    }
+
+    private sealed class BindingAccumulator(
+        CapturedTable primaryTable, string[] primaryColumns, CapturedTable sourceTable)
+    {
+        /// <summary>The table whose rows are re-emitted.</summary>
+        public CapturedTable PrimaryTable { get; } = primaryTable;
+
+        /// <summary>The primary-table columns the accumulated tuples match.</summary>
+        public string[] PrimaryColumns { get; } = primaryColumns;
+
+        /// <summary>The table whose changes triggered the fan-out.</summary>
+        public CapturedTable SourceTable { get; } = sourceTable;
+
         public HashSet<object?[]> Seen { get; } = new(LookupTupleComparer.Instance);
         public List<object?[]> Tuples { get; } = [];
         public RawChange Representative { get; set; } = null!;

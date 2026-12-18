@@ -64,6 +64,18 @@ public sealed record BackfillState(
     internal string? CursorJson { get; init; }
 
     /// <summary>
+    /// The sink destinations the current run started with; null when the row predates this column.
+    /// A run resumed with a destination outside this set restarts, since that destination missed the
+    /// chunks already delivered. Completing the run records them as <see cref="CompletedTargets"/>.
+    /// </summary>
+    internal IReadOnlyList<string>? RunTargets { get; init; }
+
+    /// <summary>
+    /// The sink destinations the last completed backfill delivered to; null when none is recorded.
+    /// </summary>
+    internal IReadOnlyList<string>? CompletedTargets { get; init; }
+
+    /// <summary>
     /// The planner's row estimate for the table (partitions summed) when the current run started fresh;
     /// null when unknown (never analysed, or the row predates this column). Compare with
     /// <see cref="RowsCopied"/> for progress; it is an estimate, so the final count may differ.

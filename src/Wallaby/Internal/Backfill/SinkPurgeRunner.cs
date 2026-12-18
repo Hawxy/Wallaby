@@ -15,10 +15,23 @@ internal sealed class SinkPurgeRunner(
     WallabyInstrumentation instrumentation,
     ILogger logger)
 {
-    public async Task PurgeAsync(BackfillTable table, CancellationToken ct)
+    /// <summary>True when the target's destination can be emptied: a fixed destination on a purging sink.</summary>
+    public bool CanPurge(SinkPurgeTarget target)
+        => !target.Scoped && sinks[target.SinkName] is ISinkPurger;
+
+    /// <summary>
+    /// Purge the table's targets. A target whose key is in <paramref name="purged"/> is left alone, and
+    /// each one purged is added to it, so tables sharing a destination purge it once between them.
+    /// </summary>
+    public async Task PurgeAsync(BackfillTable table, CancellationToken ct, ISet<string>? purged = null)
     {
         foreach (var target in table.PurgeTargets)
         {
+            if (purged?.Contains(target.Key) == true)
+            {
+                continue;
+            }
+
             var sink = sinks[target.SinkName];
             if (sink is not ISinkPurger purger)
             {
@@ -49,6 +62,7 @@ internal sealed class SinkPurgeRunner(
                 activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
                 throw;
             }
+            purged?.Add(target.Key);
             logger.SinkPurged(sink.Name, table.Table.QualifiedName, target.Destination ?? "(default)");
         }
     }

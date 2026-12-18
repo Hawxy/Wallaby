@@ -105,6 +105,33 @@ app's `ConfigureServices`, but they work on any `IServiceCollection` you may pro
 participates in the standard options pattern, `ConfigureWallabyOptions` is equivalent to
 `services.PostConfigure<WallabyOptions>(...)`, use whichever reads better in your test host.
 
+## Projecting without replication
+
+`WallabyProjection` runs an entity's registered mappings over
+the rows currently in its table, reading them the way a backfill does. It does not require any slots or publications
+and no running host.
+
+```csharp
+await using var provider = services.BuildServiceProvider();
+
+// The records the sink would receive, in primary-key order. Nothing is delivered.
+IReadOnlyList<SinkRecord> records = await WallabyProjection.ProjectAsync<Product>(provider);
+
+// Or deliver them to the registered sinks (a replaced sink receives them instead):
+int delivered = await WallabyProjection.DeliverAsync<Product>(provider);
+```
+
+The rows go through your application's own transforms, document id rules and destinations, and arrive
+marked as backfill records. Use `ProjectAsync` to assert on document shape, and `DeliverAsync` to seed
+a real destination (a test Meilisearch, say) before exercising search against it.
+
+- When an entity is mapped under several sinks, `ProjectAsync` needs the sink name:
+  `ProjectAsync<Product>(provider, "meili")`. `DeliverAsync` delivers to all of them unless you name one.
+- `DeliverAsync` initializes the sinks first and throws if a sink does not accept a batch.
+- Only the entity's own rows are read. [`DependsOn`](/providers/entity-framework-core/#dependent-tables)
+  fan-out, deletes and ordering against live changes are pipeline behaviour, so cover those with the
+  end-to-end recipe above.
+
 ## Waiting for streaming
 
 Rows committed before the replication slot exists are invisible to the pipeline (unless a backfill picks

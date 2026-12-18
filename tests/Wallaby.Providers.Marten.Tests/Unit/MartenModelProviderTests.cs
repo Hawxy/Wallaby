@@ -114,9 +114,9 @@ public class MartenModelProviderTests
         var spec = new CaptureSpec
         {
             DeclaredEntities = [typeof(PlainDoc)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>>
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>>
             {
-                [typeof(PlainDoc)] = [navigation],
+                [typeof(PlainDoc)] = [new NavigationDependency(navigation)],
             },
         };
 

@@ -19,7 +19,7 @@ namespace Wallaby.Client;
 /// <see cref="GetBackfillStatusAsync"/>) report Running and empty, revocations
 /// (<see cref="ResumeAsync(CancellationToken)"/>, <see cref="CancelBackfillAsync"/>) return false as there is
 /// nothing to undo, and requests (suspend, backfill, widen, restore) throw
-/// <see cref="InvalidOperationException"/> because they need a current host to act on them.
+/// <see cref="WallabySchemaVersionException"/> because they need a current host to act on them.
 /// </para>
 /// </summary>
 public sealed class WallabyControlClient : IAsyncDisposable
@@ -160,7 +160,7 @@ public sealed class WallabyControlClient : IAsyncDisposable
 
     private async Task<int> GetSchemaVersionAsync(CancellationToken ct)
     {
-        if (_schemaVersion < ControlContract.SchemaVersion)
+        if (_schemaVersion < ControlContract.ClientSchemaVersion)
         {
             _schemaVersion = await ControlOperations.GetSchemaVersionAsync(_dataSource, ct);
         }
@@ -174,17 +174,17 @@ public sealed class WallabyControlClient : IAsyncDisposable
     private async Task RequireCurrentSchemaAsync(CancellationToken ct)
     {
         var version = await GetSchemaVersionAsync(ct);
-        if (version >= ControlContract.SchemaVersion)
+        if (version >= ControlContract.ClientSchemaVersion)
         {
             return;
         }
 
-        throw new WallabySchemaVersionException(version, ControlContract.SchemaVersion, version == 0
+        throw new WallabySchemaVersionException(version, ControlContract.ClientSchemaVersion, version == 0
             ? "This database has no wallaby.schema_version ledger: no Wallaby host recent enough for " +
               "remote control has run against it. Deploy a Wallaby host first — it creates and migrates " +
               "the wallaby schema at startup."
             : $"This database's wallaby schema is at version {version}; this operation requires version " +
-              $"{ControlContract.SchemaVersion} or newer. Deploy a newer Wallaby host first — it migrates " +
+              $"{ControlContract.ClientSchemaVersion} or newer. Deploy a newer Wallaby host first — it migrates " +
               "the schema at startup.");
     }
 
@@ -202,8 +202,11 @@ public sealed class WallabyControlClient : IAsyncDisposable
     /// </summary>
     /// <exception cref="WallabySchemaVersionException">
     /// The database's wallaby schema is older than this client requires (or no Wallaby host has ever
-    /// run against it), or the installation is suspended (a suspension already drops the managed
-    /// publications, so blocked migrations run now).
+    /// run against it): deploy a newer host first; it migrates the schema at startup.
+    /// </exception>
+    /// <exception cref="WallabySuspendedException">
+    /// The installation is suspended. A suspension already drops the managed publications, so blocked
+    /// migrations run now.
     /// </exception>
     /// <exception cref="WallabyControlTimeoutException">
     /// The <see cref="WallabyWidenOptions.Timeout"/> expired while some managed publication still
@@ -223,10 +226,11 @@ public sealed class WallabyControlClient : IAsyncDisposable
             var current = await GetStateAsync(ct);
             if (current.State != WallabySuspensionState.Running)
             {
-                throw new InvalidOperationException(
+                throw new WallabySuspendedException(
                     "The installation is suspended; widening is refused because a suspension already " +
                     "drops the managed publications — blocked schema migrations run freely now. Run the " +
-                    "migration, or ResumeAsync first if you meant to widen instead of suspending.");
+                    "migration, or ResumeAsync first if you meant to widen instead of suspending.",
+                    current);
             }
             // Already widened: idempotent, fall through so the wait still verifies completion.
         }

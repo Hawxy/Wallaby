@@ -66,6 +66,12 @@ internal interface IBackfillStateStore
     Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct);
 
     /// <summary>
+    /// Record <paramref name="targets"/> as the destinations the table's last completed backfill
+    /// delivered to, outside a run (a completing run records its own). The table's state row must exist.
+    /// </summary>
+    Task SetTargetsAsync(string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct);
+
+    /// <summary>
     /// Open a subscription the scheduler waits on between passes, so it wakes the moment a backfill is
     /// requested (via LISTEN/NOTIFY) instead of waiting out the poll interval.
     /// </summary>

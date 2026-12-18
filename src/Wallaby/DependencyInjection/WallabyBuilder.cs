@@ -174,7 +174,7 @@ public sealed class WallabyBuilder
     public WallabySinkBuilder AddSink(ISink sink)
     {
         ArgumentNullException.ThrowIfNull(sink);
-        var registration = new SinkRegistration { Name = sink.Name, Factory = _ => sink };
+        var registration = new SinkRegistration { Name = sink.Name, Factory = _ => sink, SharedInstance = true };
         _configuration.Sinks.Add(registration);
         return new WallabySinkBuilder(this, registration);
     }
@@ -336,6 +336,13 @@ public sealed class WallabyBuilder
                     $"Map<{mapping.EntityClrType.Name}>().ScopedBy(...) has no effect: add .ScopedDestination(...) or register " +
                     "scoped enrichment sessions (UseScopedDbContext(...) for EF Core, UseTenantSessions() for Marten).");
             }
+        }
+
+        // Sink defaults are not known until the sinks are built, so a mapping without a destination is
+        // only compared against other such mappings here; the runtime repeats the check with the default.
+        foreach (var sink in _configuration.Sinks)
+        {
+            SinkDestinations.ValidateDistinct(sink, defaultDestination: null);
         }
 
         // All mappings of one entity type capture the same table, so they must resolve to one provider.

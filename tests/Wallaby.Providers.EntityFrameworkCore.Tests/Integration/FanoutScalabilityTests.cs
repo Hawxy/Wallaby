@@ -91,6 +91,42 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
     }
 
     [Test]
+    public async Task Deleting_a_dependent_row_refreshes_its_primary_under_full_identity()
+    {
+        await using var harness = WallabyTestHarness.ForTestModel(pg.ConnectionString);
+        var capture = harness.AddCaptureSink();
+        harness.Project<Category>("capture", destination: null, c => new WallabyDocument { ["name"] = c.Name });
+        harness.DependsOn<Category, List<Product>>(c => c.Products);
+
+        // Seeded before self-config: the category can only reach the sink via the fan-out.
+        var category = await harness.Db.AddCategoryAsync("Parent");
+        var productId = await harness.Db.AddProductAsync(category, "leaver");
+
+        // products.CategoryId is not a key column, so the delete carries it only under full identity.
+        await harness.Db.SetReplicaIdentityFullAsync("products");
+        try
+        {
+            await harness.SelfConfigureAsync();
+            await harness.StartAsync();
+            try
+            {
+                await harness.Db.DeleteProductAsync(productId);
+
+                await harness.WaitUntilAsync(
+                    () => capture.For("categories").Any(r => r.DocumentId == category.ToString()), Timeout);
+            }
+            finally
+            {
+                await harness.StopAsync();
+            }
+        }
+        finally
+        {
+            await harness.Db.SetReplicaIdentityDefaultAsync("products");
+        }
+    }
+
+    [Test]
     public async Task Multiple_dependent_changes_in_one_transaction_fan_out_each_primary_once()
     {
         await using var harness = WallabyTestHarness.ForTestModel(pg.ConnectionString);

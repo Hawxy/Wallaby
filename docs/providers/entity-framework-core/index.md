@@ -86,7 +86,9 @@ sink.Map<Product>()
     .UsingTransform(/* reads Category + Labels */);
 ```
 
-The navigation is resolved against the EF model at startup and must be a single one-hop navigation.
+The navigation is resolved against the EF model at startup and must be a single one-hop navigation
+(relationships with [no navigation](#dependencies-without-a-navigation), or
+[more than one step away](#dependencies-through-other-tables), are covered below).
 With the mapping above, a change to `categories` or the `product_labels` join table re-emits the
 affected products through the same transform. The [fan-out walkthrough](/how-it-works#flow-fanout-step-4)
 shows the path a dependent change takes.
@@ -94,6 +96,70 @@ shows the path a dependent change takes.
 If a dependent table isn't also mapped and consumed in its own right, Wallaby only captures (and
 [publishes](/configuration#publication-column-lists)) its primary-key and lookup columns, which keeps
 the amount of data sent over the wire down.
+
+A collection navigation usually fans out through a column that isn't part of the dependent table's
+primary key: `DependsOn(c => c.Products)` reads `products.category_id`. A delete, or an update that
+moves the row to another parent, only carries the old value under `REPLICA IDENTITY FULL`, so without
+it the entity that lost the row isn't re-emitted. Self-config warns at startup with the exact DDL
+([apply it in a migration](#replica-identity-in-migrations)), and publishes such a table whole so the
+change is safe to make. Join tables and owned side tables normally key on the foreign key and don't
+need it.
+
+#### Dependencies without a navigation
+
+Models that keep aggregates apart often relate them by key only, with no navigation property to point
+`DependsOn` at. Name the key instead:
+
+```csharp
+sink.Map<Order>()
+    // order_notes rows hold the order's key
+    .DependsOnKey((OrderNote n) => n.OrderId)
+    // the order holds a customer's key
+    .DependsOnReference<Order, Customer>(o => o.CustomerId)
+    .UsingTransform(/* reads notes + the customer */);
+```
+
+- `DependsOnKey` is for a table whose rows hold your entity's primary key (child and link tables).
+- `DependsOnReference` is for a table your entity points at. A column that can point at one of several
+  tables is declared once per table. Index the column, since each fan-out looks your entity up by it.
+
+A key selector takes a property (`n => n.OrderId`), a shadow property
+(`n => EF.Property<int>(n, "OrderId")`), or an anonymous type for a composite key
+(`n => new { n.A, n.B }`, in key order). Both methods also take property names as strings. No foreign
+key has to exist in the database or the model: the columns only need the same type.
+
+#### Dependencies through other tables
+
+When the table your transform reads is more than one step away, describe the route with
+`DependsOnPath`. Here an order is re-emitted when a product on one of its lines changes:
+
+```csharp
+sink.Map<Order>()
+    .DependsOnPath<Order, Product>(path => path
+        .Through<OrderLine>(l => l.ProductId, l => l.OrderId))
+    .UsingTransform(/* reads the lines' products */);
+```
+
+Each `Through<T>(match, next)` finds the rows of `T` whose `match` equals the previous step's values and
+carries their `next` on. The route starts from the changed row's primary key (use `From(...)` to start
+from another column) and the last hop's `next` has to be your entity's primary key. Chain more hops for
+longer routes:
+
+```csharp
+// a customer is re-emitted when a product they ordered changes
+sink.Map<Customer>()
+    .DependsOnPath<Customer, Product>(path => path
+        .Through<OrderLine>(l => l.ProductId, l => l.OrderId)
+        .Through<Order>(o => o.Id, o => o.CustomerId));
+```
+
+Every table on the route is captured as a dependency in its own right, so adding or removing an order
+line re-emits its order without another declaration. That also means the
+[replica identity rule above](#dependent-tables) applies to each of them: here `orders.customer_id`
+isn't a key column, so `orders` needs `REPLICA IDENTITY FULL` for a deleted or re-assigned order to
+re-emit the customer it left.
+
+The hops are followed with queries against current table state, so index each `match` column.
 
 ### Declaring consumed columns
 
@@ -254,7 +320,8 @@ The registration itself can also live outside `AddWallaby` as a
 
 Some captured tables need `REPLICA IDENTITY FULL` so previous rows appear in the changeset. This is required for
 mappings with a [`ScopedDestination`](/providers/entity-framework-core/multi-tenancy) (deletes must
-carry the scope key) and transforms that project from the change's old values. Self-config detects a
+carry the scope key), transforms that project from the change's old values, and
+[dependent tables](#dependent-tables) read through a column outside their primary key. Self-config detects a
 missing replica identity at startup and logs the exact DDL, apply it through your EF migrations with
 the `MigrationBuilder` helpers:
 
@@ -295,7 +362,8 @@ A single change to a principal row can affect a large number of dependents (e.g.
 a million products). Wallaby keeps this bounded:
 
 - **Consolidated lookups**: All distinct keys changed for a dependent table in one transaction are resolved
-  with a single `IN (…)` query per relationship.
+  with a single `IN (…)` query per relationship. A [path](#dependencies-through-other-tables) adds one
+  such query per hop, read in pages so a route that fans out widely never holds more than a page per hop.
 - **Inline first page, offloaded tail**: The first [`MaxBatchSize`](/configuration#general-options) affected rows
   are re-emitted inline. If more remain, the rest is handed to *scoped backfill jobs* that re-snapshot
   them asynchronously. This lets the trigger

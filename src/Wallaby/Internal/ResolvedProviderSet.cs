@@ -100,6 +100,7 @@ internal sealed class ResolvedProviderSet
 
         var tables = new List<CapturedTable>();
         var bindings = new List<DependentBinding>();
+        var paths = new List<DependentPathBinding>();
         var tableOwners = new Dictionary<(string Schema, string Table), string>();
         var typeOwners = new Dictionary<Type, string>();
         foreach (var provider in providers)
@@ -126,12 +127,13 @@ internal sealed class ResolvedProviderSet
                 tables.Add(table);
             }
             bindings.AddRange(provider.Plan.Model.DependentBindings);
+            paths.AddRange(provider.Plan.Model.DependentPaths);
         }
 
         return new CapturePlan
         {
             Model = new WallabyModel(
-                tables, bindings, [.. providers.SelectMany(p => p.Plan.Model.Warnings)]),
+                tables, bindings, [.. providers.SelectMany(p => p.Plan.Model.Warnings)], paths),
             Materializer = new CompositeRowMaterializer(providers.Select(p => p.Plan)),
         };
     }

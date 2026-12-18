@@ -124,6 +124,61 @@ public class AttributeValidationTests
     }
 
     [Test]
+    public async Task An_optional_attribute_may_be_absent()
+    {
+        var sink = Sink(new StubHandler(), o => o
+            .ConfigureIndex("products", s => s.FilterableAttributes = ["category", "riskOwner"])
+            .OptionalAttributes("riskOwner"));
+
+        var result = await DeliverAsync(sink, new WallabyDocument { ["category"] = "toys" });
+
+        result.Status.ShouldBe(DeliveryStatus.Success);
+    }
+
+    [Test]
+    public async Task Attributes_not_listed_as_optional_stay_required()
+    {
+        var sink = Sink(new StubHandler(), o => o
+            .ConfigureIndex("products", s => s.FilterableAttributes = ["category", "riskOwner"])
+            .OptionalAttributes("riskOwner"));
+
+        var result = await DeliverAsync(sink, new WallabyDocument { ["riskOwner"] = "kanga" });
+
+        result.Status.ShouldBe(DeliveryStatus.PermanentFailure);
+        result.Error!.ShouldContain("category");
+        result.Error!.ShouldNotContain("riskOwner");
+    }
+
+    [Test]
+    public async Task An_optional_dotted_attribute_matches_by_its_full_name()
+    {
+        var sink = Sink(new StubHandler(), o => o
+            .ConfigureIndex("products", s => s.SortableAttributes = ["author.name"])
+            .OptionalAttributes("author.name"));
+
+        var result = await DeliverAsync(sink, new WallabyDocument
+        {
+            ["author"] = new WallabyDocument { ["bio"] = "kanga" },
+        });
+
+        result.Status.ShouldBe(DeliveryStatus.Success);
+    }
+
+    [Test]
+    public async Task Optional_attributes_set_on_the_index_config_are_honoured()
+    {
+        var sink = Sink(new StubHandler(), o =>
+        {
+            o.ConfigureIndex("products", s => s.FilterableAttributes = ["category"]);
+            o.Indexes[0].OptionalAttributes.Add("category");
+        });
+
+        var result = await DeliverAsync(sink, new WallabyDocument { ["name"] = "kanga" });
+
+        result.Status.ShouldBe(DeliveryStatus.Success);
+    }
+
+    [Test]
     public async Task A_delete_only_batch_to_a_missing_index_succeeds()
     {
         // Deletes don't auto-create indexes, so a scoped index that only ever saw deletions would

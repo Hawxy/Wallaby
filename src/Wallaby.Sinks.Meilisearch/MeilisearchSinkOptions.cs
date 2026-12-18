@@ -47,7 +47,7 @@ public sealed class MeilisearchSinkOptions
     /// When true (the default), every upsert document is checked against its index's configured attributes
     /// (searchable/filterable/sortable from <see cref="ConfigureIndex"/>): if a configured attribute is not a
     /// key on the document, delivery fails permanently rather than silently indexing a document Meilisearch
-    /// cannot filter or sort on.
+    /// cannot filter or sort on. An index's <see cref="MeilisearchIndexConfig.OptionalAttributes"/> are exempt.
     /// </summary>
     public bool ValidateConfiguredAttributes { get; set; } = true;
 
@@ -66,22 +66,23 @@ public sealed class MeilisearchSinkOptions
 
     /// <summary>
     /// Declare an index to ensure exists (created with <see cref="PrimaryKey"/> if missing) and optionally
-    /// configure at startup. Fluent; call once per index.
+    /// configure at startup. Call once per index; the returned builder takes per-index options and
+    /// declares further indexes.
     /// </summary>
-    public MeilisearchSinkOptions ConfigureIndex(string name, Action<Settings>? configure = null)
+    public MeilisearchIndexBuilder ConfigureIndex(string name, Action<Settings>? configure = null)
     {
         Settings? settings = null;
         if (configure is not null) {
             settings = new Settings();
             configure(settings);
         }
-        
+
         var config = new MeilisearchIndexConfig
         {
             Name = name,
             Settings = settings
         };
         Indexes.Add(config);
-        return this;
+        return new MeilisearchIndexBuilder(this, config);
     }
 }

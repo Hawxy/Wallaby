@@ -10,6 +10,8 @@ public sealed class WallabyModel
     private readonly Dictionary<(string Schema, string Table), CapturedTable> _byQualifiedName;
     private readonly Dictionary<Type, CapturedTable> _byClrType;
     private readonly Dictionary<(string Schema, string Table), List<DependentBinding>> _bindingsByDependentTable;
+    private readonly Dictionary<(string Schema, string Table), List<DependentPathBinding>> _pathsByStartTable;
+    private readonly Dictionary<(string Schema, string Table), string[]> _nonKeyLookupColumns;
 
     /// <summary>Create a model with no dependent fan-out bindings.</summary>
     public WallabyModel(IReadOnlyList<CapturedTable> tables)
@@ -20,10 +22,11 @@ public sealed class WallabyModel
     /// <summary>Create a model from captured tables and the dependent fan-out bindings between them.</summary>
     public WallabyModel(
         IReadOnlyList<CapturedTable> tables, IReadOnlyList<DependentBinding> dependentBindings,
-        IReadOnlyList<string>? warnings = null)
+        IReadOnlyList<string>? warnings = null, IReadOnlyList<DependentPathBinding>? dependentPaths = null)
     {
         Tables = tables ?? throw new ArgumentNullException(nameof(tables));
         DependentBindings = dependentBindings ?? throw new ArgumentNullException(nameof(dependentBindings));
+        DependentPaths = dependentPaths ?? [];
         Warnings = warnings ?? [];
 
         _byQualifiedName = tables.ToDictionary(t => (t.Schema, t.TableName));
@@ -41,6 +44,29 @@ public sealed class WallabyModel
             }
             list.Add(binding);
         }
+
+        _pathsByStartTable = DependentPaths
+            .GroupBy(p => (p.StartTable.Schema, p.StartTable.TableName))
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        // Every column a fan-out reads from a changed row, per source table.
+        var readColumns = dependentBindings
+            .Select(b => (Table: b.DependentTable, Columns: b.Lookup.Select(l => l.DependentColumn)))
+            .Concat(DependentPaths.Select(p => (Table: p.StartTable, Columns: p.StartColumns.AsEnumerable())));
+        _nonKeyLookupColumns = new Dictionary<(string, string), string[]>();
+        foreach (var group in readColumns.GroupBy(r => (r.Table.Schema, r.Table.TableName)))
+        {
+            var table = group.First().Table;
+            var outsideKey = group
+                .SelectMany(r => r.Columns)
+                .Where(column => table.PrimaryKey.All(pk => pk.ColumnName != column))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (outsideKey.Length > 0)
+            {
+                _nonKeyLookupColumns[group.Key] = outsideKey;
+            }
+        }
     }
 
     /// <summary>All captured tables (primary mappings plus any tables captured only for fan-out).</summary>
@@ -48,6 +74,12 @@ public sealed class WallabyModel
 
     /// <summary>Rules that fan a dependent-table change out to synthetic primary-table updates.</summary>
     public IReadOnlyList<DependentBinding> DependentBindings { get; }
+
+    /// <summary>Rules that fan a change out to primary rows reached through intermediate tables.</summary>
+    public IReadOnlyList<DependentPathBinding> DependentPaths { get; }
+
+    /// <summary>True when a change to some captured table fans out to another table's rows.</summary>
+    public bool HasFanout => DependentBindings.Count > 0 || DependentPaths.Count > 0;
 
     /// <summary>
     /// Provider warnings about capture gaps in this model (e.g. an owned member whose data is not on the
@@ -68,4 +100,21 @@ public sealed class WallabyModel
         => _bindingsByDependentTable.TryGetValue((schema, table), out var list)
             ? list
             : Array.Empty<DependentBinding>();
+
+    /// <summary>Path bindings that start at the table; empty when no path starts there.</summary>
+    public IReadOnlyList<DependentPathBinding> FindPathsFromStart(string schema, string table)
+        => _pathsByStartTable.TryGetValue((schema, table), out var list)
+            ? list
+            : Array.Empty<DependentPathBinding>();
+
+    /// <summary>
+    /// The columns a fan-out reads from this table that are outside its primary key. A delete, or an
+    /// update that changes one, carries the old value only under <c>REPLICA IDENTITY FULL</c>; without it
+    /// the rows that depended on the old value are not re-emitted. Empty when every lookup column is a
+    /// key column, or the table is not a fan-out source.
+    /// </summary>
+    public IReadOnlyList<string> FindNonKeyLookupColumns(string schema, string table)
+        => _nonKeyLookupColumns.TryGetValue((schema, table), out var columns)
+            ? columns
+            : Array.Empty<string>();
 }

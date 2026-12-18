@@ -14,7 +14,7 @@ namespace Wallaby.Sinks.Pgvector;
 /// re-embed unchanged text. Embedding and transient database failures surface as retryable delivery
 /// results, riding the dispatcher's backoff.
 /// </summary>
-public sealed class PgvectorSink : ISink, ISinkInitializer, ISinkPurger, IAsyncDisposable
+public sealed class PgvectorSink : ISink, ISinkDefaultDestination, ISinkInitializer, ISinkPurger, IAsyncDisposable
 {
     private readonly PgvectorSinkOptions _options;
     private readonly NpgsqlDataSource _dataSource;
@@ -38,6 +38,8 @@ public sealed class PgvectorSink : ISink, ISinkInitializer, ISinkPurger, IAsyncD
         _tables = new PgvectorTables(name, _dataSource, options);
         _rows = new PgvectorRowBuilder(options, _tables);
     }
+
+    string? ISinkDefaultDestination.DefaultDestination => _options.DefaultTable;
 
     /// <inheritdoc />
     public string Name { get; }

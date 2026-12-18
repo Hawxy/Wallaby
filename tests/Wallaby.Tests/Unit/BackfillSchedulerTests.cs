@@ -108,7 +108,7 @@ public class BackfillSchedulerTests
     // ---- per-table failure isolation ----
 
     // The two tables SchedulerFor maps; ListAsync answers for exactly these.
-    private static readonly string[] MappedTables = ["public.products", "public.orders"];
+    private static readonly string[] MappedTables = ["public.products", "public.orders", "public.customers"];
 
     private sealed class StubEstimator(Func<CapturedTable, long?> estimate) : IBackfillRowEstimator
     {
@@ -130,6 +130,9 @@ public class BackfillSchedulerTests
 
     private sealed class RecordingStore(Func<string, BackfillState?> stateFor) : IBackfillStateStore
     {
+        /// <summary>Requests, purges (appended by <see cref="PurgingSink"/>), fresh-run saves and target writes, in order.</summary>
+        public List<string> Events { get; } = [];
+        public Dictionary<string, string[]> Recorded { get; } = [];
         public List<string> Saved { get; } = [];
         public List<BackfillState> SavedStates { get; } = [];
         public List<string> Failed { get; } = [];
@@ -140,6 +143,7 @@ public class BackfillSchedulerTests
         {
             Saved.Add(state.TableQualifiedName);
             SavedStates.Add(state);
+            Events.Add($"save {state.TableQualifiedName}");
             return Task.CompletedTask;
         }
         public Task<DateTimeOffset> FailAsync(string t, string error, CancellationToken ct)
@@ -150,7 +154,11 @@ public class BackfillSchedulerTests
 
         public Task SaveProgressAsync(string t, BackfillStatus s, string? c, long r, CancellationToken ct)
             => Task.CompletedTask;
-        public Task RequestAsync(string t, bool purge, CancellationToken ct) => Task.CompletedTask;
+        public Task RequestAsync(string t, bool purge, CancellationToken ct)
+        {
+            Events.Add($"request {t} purge={purge}");
+            return Task.CompletedTask;
+        }
         public Task<bool> CancelRequestAsync(string t, CancellationToken ct) => Task.FromResult(false);
         public Task ClearFailureAsync(string t, CancellationToken ct) => Task.CompletedTask;
         public Task<int> MaxAttemptsAsync(CancellationToken ct) => Task.FromResult(0);
@@ -158,33 +166,306 @@ public class BackfillSchedulerTests
             => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<BackfillState>>(
-                MappedTables.Select(stateFor).OfType<BackfillState>().ToList());
+                MappedTables.Select(stateFor).OfType<BackfillState>()
+                    .Select(s => s with { CompletedTargets = Recorded.GetValueOrDefault(s.TableQualifiedName) })
+                    .ToList());
+        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+        {
+            Events.Add($"targets {t} [{string.Join(",", targets)}]");
+            return Task.CompletedTask;
+        }
         public INotifySubscription Subscribe() => new WaitSignal([], () => { });
     }
 
-    private static BackfillScheduler SchedulerFor(
-        RecordingStore store, out NpgsqlDataSource dataSource, IBackfillRowEstimator? estimator = null)
+    private static CapturedTable Table(string name) => new()
     {
-        CapturedTable Table(string name) => new()
-        {
-            EntityClrType = typeof(object),
-            Schema = "public",
-            TableName = name,
-            Columns = [],
-            PrimaryKey = [],
-        };
+        EntityClrType = typeof(object),
+        Schema = "public",
+        TableName = name,
+        Columns = [],
+        PrimaryKey = [],
+    };
 
+    private static BackfillTable Mapped(string name, params SinkPurgeTarget[] targets)
+        => new(Table(name), "v1", PurgeOnVersionChange: false, targets);
+
+    private static SinkPurgeTarget Target(string sink, string? destination) => new(sink, destination, Scoped: false);
+
+    private static BackfillScheduler SchedulerFor(
+        RecordingStore store, out NpgsqlDataSource dataSource, IBackfillRowEstimator? estimator = null,
+        IReadOnlyList<BackfillTable>? tables = null, IReadOnlyDictionary<string, ISink>? sinks = null,
+        BackfillSchedulerOptions? options = null)
+    {
         // Port 1 refuses connections, so any coordinator run fails fast.
         dataSource = NpgsqlDataSource.Create("Host=localhost;Port=1;Username=u;Password=p;Database=d;Timeout=1");
         var coordinator = new WatermarkBackfillCoordinator(dataSource, store, NullLogger.Instance);
         return new BackfillScheduler(
-            [
-                new BackfillTable(Table("products"), "v1", PurgeOnVersionChange: false, PurgeTargets: []),
-                new BackfillTable(Table("orders"), "v1", PurgeOnVersionChange: false, PurgeTargets: []),
-            ],
+            tables ?? [Mapped("products"), Mapped("orders")],
             store, coordinator,
-            new SinkPurgeRunner(new Dictionary<string, ISink>(), WallabyInstrumentation.NoOp, NullLogger.Instance),
-            new BackfillSchedulerOptions(), NullLogger.Instance, estimator: estimator);
+            new SinkPurgeRunner(sinks ?? new Dictionary<string, ISink>(), WallabyInstrumentation.NoOp, NullLogger.Instance),
+            options ?? new BackfillSchedulerOptions(), NullLogger.Instance, estimator: estimator);
+    }
+
+    /// <summary>A sink that records each purge into the store's event log, so ordering against requests is observable.</summary>
+    private sealed class PurgingSink(string name, List<string> events, string? failOn = null) : ISink, ISinkPurger
+    {
+        public string Name => name;
+        public Task<DeliveryResult> DeliverAsync(SinkBatch batch, CancellationToken ct) => Task.FromResult(DeliveryResult.Success);
+        public Task PurgeAsync(SinkPurgeRequest request, CancellationToken ct)
+        {
+            if (request.Destination == failOn)
+            {
+                throw new InvalidOperationException("purge failed");
+            }
+            events.Add($"purge {name}/{request.Destination}");
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class PlainSink(string name) : ISink
+    {
+        public string Name => name;
+        public Task<DeliveryResult> DeliverAsync(SinkBatch batch, CancellationToken ct) => Task.FromResult(DeliveryResult.Success);
+    }
+
+    private static BackfillState Row(string table, BackfillStatus status, bool purge = false)
+        => new(table, status, "v1", RowsCopied: 0, DateTimeOffset.UtcNow, purge);
+
+    // ---- destinations ----
+
+    private static readonly string[] Search = ["search/products"];
+
+    [Test]
+    public void A_completed_table_with_an_unrecorded_destination_is_fresh_without_a_purge()
+    {
+        BackfillScheduler.Decide(
+                State(BackfillStatus.Completed, "v1") with { CompletedTargets = Search }, "v1",
+                purgeOnVersionChange: true, Defaults, ["search/products", "search/all"])
+            .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: false));
+    }
+
+    [Test]
+    public void A_completed_table_with_no_recorded_destinations_is_skipped()
+    {
+        BackfillScheduler.Decide(State(BackfillStatus.Completed, "v1"), "v1", false, Defaults, Search)
+            .Action.ShouldBe(BackfillAction.Skip);
+    }
+
+    [Test]
+    public void An_unrecorded_destination_is_skipped_when_auto_backfill_is_off()
+    {
+        var options = new BackfillSchedulerOptions { AutoBackfillOnVersionChange = false };
+        BackfillScheduler.Decide(
+                State(BackfillStatus.Completed, "v1") with { CompletedTargets = Search }, "v1", false, options, ["search/all"])
+            .Action.ShouldBe(BackfillAction.Skip);
+    }
+
+    [Test]
+    public void A_run_resumed_with_a_destination_it_did_not_start_with_restarts()
+    {
+        var state = State(BackfillStatus.InProgress, "v1") with { RunTargets = Search };
+
+        BackfillScheduler.Decide(state, "v1", false, Defaults, ["search/products", "search/all"])
+            .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: false));
+        BackfillScheduler.Decide(state, "v1", false, Defaults, Search).Action.ShouldBe(BackfillAction.Resume);
+    }
+
+    [Test]
+    public void A_run_started_before_destinations_were_stamped_restarts()
+    {
+        BackfillScheduler.Decide(State(BackfillStatus.InProgress, "v1"), "v1", false, Defaults, ["search/all"])
+            .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: false));
+        BackfillScheduler.Decide(State(BackfillStatus.InProgress, "v1"), "v1", false, Defaults)
+            .Action.ShouldBe(BackfillAction.Resume);
+    }
+
+    [Test]
+    public void Target_keys_stay_distinct_when_names_contain_the_separator_or_the_scoped_marker()
+    {
+        new SinkPurgeTarget("search", "eu/products", Scoped: false).Key
+            .ShouldNotBe(new SinkPurgeTarget("search/eu", "products", Scoped: false).Key);
+        new SinkPurgeTarget("search", "@scoped", Scoped: false).Key
+            .ShouldNotBe(new SinkPurgeTarget("search", null, Scoped: true).Key);
+        new SinkPurgeTarget("search", "products", Scoped: false).Key.ShouldBe("search/products");
+    }
+
+    [Test]
+    public async Task A_completed_table_with_nothing_recorded_adopts_its_destinations_without_a_backfill()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
+        var scheduler = SchedulerFor(
+            store, out var dataSource, tables: [Mapped("products", Target("search", "products"))]);
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(["targets public.products [search/products]"]);
+    }
+
+    [Test]
+    public async Task A_destination_no_mapping_delivers_to_is_forgotten()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
+        store.Recorded["public.products"] = ["search/products", "search/old"];
+        var scheduler = SchedulerFor(
+            store, out var dataSource, tables: [Mapped("products", Target("search", "products"))]);
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(["targets public.products [search/products]"]);
+    }
+
+    [Test]
+    public async Task A_pending_destination_is_not_recorded_as_done_when_auto_backfill_is_off()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
+        store.Recorded["public.products"] = ["search/products"];
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "products"), Target("search", "all"))],
+            options: new BackfillSchedulerOptions { AutoBackfillOnVersionChange = false });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task A_new_destination_starts_a_fresh_run_stamped_with_the_current_destinations()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
+        store.Recorded["public.products"] = ["search/products"];
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "products"), Target("search", "all"))]);
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        // The run itself fails (no database), so nothing is recorded as delivered.
+        store.Events.ShouldBe(["save public.products"]);
+        store.SavedStates.Single().RunTargets.ShouldBe(["search/products", "search/all"]);
+    }
+
+    // ---- purge cascade ----
+
+    [Test]
+    public async Task A_purge_first_requests_every_other_table_on_the_destination_then_purges_once()
+    {
+        var store = new RecordingStore(t => t == "public.products"
+            ? Row(t, BackfillStatus.Requested, purge: true)
+            : Row(t, BackfillStatus.Completed));
+        store.Recorded["public.orders"] = ["search/all"];
+        store.Recorded["public.customers"] = ["search/customers"];
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables:
+            [
+                Mapped("orders", Target("search", "all")),
+                Mapped("products", Target("search", "all")),
+                Mapped("customers", Target("search", "customers")),
+            ],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events) });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        // The table on another destination is untouched; the sibling is queued before the purge.
+        store.Events.ShouldBe(
+        [
+            "request public.orders purge=False",
+            "purge search/all",
+            "save public.orders",
+            "save public.products",
+        ]);
+    }
+
+    [Test]
+    public async Task Two_purging_tables_on_one_destination_purge_it_once()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Requested, purge: true));
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events) });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(["purge search/all", "save public.products", "save public.orders"]);
+    }
+
+    [Test]
+    public async Task A_cancelled_table_on_a_purged_destination_is_requested_again()
+    {
+        var store = new RecordingStore(t => t == "public.products"
+            ? Row(t, BackfillStatus.Requested, purge: true)
+            : Row(t, BackfillStatus.Cancelled));
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events) });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(
+            ["request public.orders purge=False", "purge search/all", "save public.products", "save public.orders"]);
+    }
+
+    [Test]
+    public async Task A_table_already_starting_fresh_is_not_requested_again()
+    {
+        var store = new RecordingStore(t => t == "public.products" ? Row(t, BackfillStatus.Requested, purge: true) : null);
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events) });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(["purge search/all", "save public.products", "save public.orders"]);
+    }
+
+    [Test]
+    public async Task A_sink_that_cannot_purge_cascades_nothing()
+    {
+        var store = new RecordingStore(t => t == "public.products"
+            ? Row(t, BackfillStatus.Requested, purge: true)
+            : Row(t, BackfillStatus.Completed));
+        store.Recorded["public.orders"] = ["log/all"];
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("log", "all")), Mapped("orders", Target("log", "all"))],
+            sinks: new Dictionary<string, ISink> { ["log"] = new PlainSink("log") });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(["save public.products"]);
+    }
+
+    [Test]
+    public async Task A_failed_purge_backs_its_table_off_while_the_requested_sibling_still_runs()
+    {
+        var store = new RecordingStore(t => t == "public.products"
+            ? Row(t, BackfillStatus.Requested, purge: true)
+            : Row(t, BackfillStatus.Completed));
+        store.Recorded["public.orders"] = ["search/all"];
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events, failOn: "all") });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        // The purging table keeps its Requested row and purge mark for the retry.
+        store.Events.ShouldBe(["request public.orders purge=False", "save public.orders"]);
+        store.Failed.ShouldBe(["public.products", "public.orders"]);
     }
 
     [Test]
@@ -200,6 +481,26 @@ public class BackfillSchedulerTests
         store.Saved.ShouldBe(["public.products", "public.orders"]);
         store.Failed.ShouldBe(["public.products", "public.orders"]);
         nextRetryAt.ShouldBe(store.NextAttempt);
+    }
+
+    [Test]
+    public async Task A_table_in_backoff_on_a_purged_destination_runs_this_pass()
+    {
+        var store = new RecordingStore(t => t == "public.products"
+            ? Row(t, BackfillStatus.Requested, purge: true)
+            : new BackfillState(
+                t, BackfillStatus.Requested, "v1", RowsCopied: 0, DateTimeOffset.UtcNow,
+                Purge: false, Attempts: 1, NextAttemptAt: DateTimeOffset.UtcNow.AddMinutes(5), LastError: "boom"));
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "all")), Mapped("orders", Target("search", "all"))],
+            sinks: new Dictionary<string, ISink> { ["search"] = new PurgingSink("search", store.Events) });
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(
+            ["request public.orders purge=False", "purge search/all", "save public.products", "save public.orders"]);
     }
 
     [Test]
@@ -243,6 +544,8 @@ public class BackfillSchedulerTests
 
         public Task<bool> CancelRequestAsync(string t, CancellationToken ct) => Task.FromResult(false);
 
+        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+            => Task.CompletedTask;
         public INotifySubscription Subscribe() => new WaitSignal(Events, onWait);
 
         public Task SaveAsync(BackfillState state, CancellationToken ct) => Task.CompletedTask;

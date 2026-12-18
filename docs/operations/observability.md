@@ -37,7 +37,7 @@ Durations are in **seconds** (OpenTelemetry convention);
 | `wallaby.spill.flushes` | Counter | `wallaby.slot` | Spill buffer flushes (binary `COPY` batches into `wallaby.stream_buffer`) by the default database spill backend; the source-database write I/O the spill costs. Not emitted by the disk or custom backends. |
 | `wallaby.dependent.synthetic` | Counter | `wallaby.table` | Synthetic parent changes emitted inline by dependent-table fan-out (a wide fan-out's offloaded tail is counted by the `backfill.*` metrics instead). |
 | `wallaby.changes.reselected` | Counter | `wallaby.table`, `wallaby.reselect.outcome` | Changes [healed by re-reading the row](/how-it-works#unavailable-value-self-healing-reselect) after an unavailable (unchanged TOAST) value, by outcome (`healed`/`row_gone`). |
-| `wallaby.transform.duration` | Histogram (s) | `wallaby.entity`, `wallaby.sink` | Time spent invoking a mapping's transform for a batch. |
+| `wallaby.transform.duration` | Histogram (s) | `wallaby.entity`, `wallaby.sink`, `wallaby.destination` | Time spent invoking a mapping's transform for a batch. The destination is the mapping's fixed name, `(default)` when it names none, or `(scoped)`. |
 | `wallaby.sink.delivery.duration` | Histogram (s) | `wallaby.sink`, `wallaby.delivery.outcome` | Duration of a single sink delivery attempt (its count by outcome gives attempts and retries). |
 | `wallaby.sink.records.delivered` | Counter | `wallaby.sink` | Records accepted by a sink. |
 | `wallaby.sink.delivery.failures` | Counter | `wallaby.sink`, `wallaby.delivery.outcome` | Failed deliveries (`retryable`/`permanent`). |
@@ -77,7 +77,7 @@ The activity source `Wallaby` emits one span per unit of work:
 | `selfconfig` | Internal | `wallaby.slot`; server validation and publication/slot/state-schema setup (child of `leader.bootstrap` when hosted); status `Error` on fault |
 | `slot.repair` | Internal | child of `leader.bootstrap`: slot-loss gap detection (and re-backfill marking when one is found) |
 | `sink.initialize` | Internal | `wallaby.sink`; child of `leader.bootstrap`, one per sink with one-time setup |
-| `sink.purge` | Internal | `wallaby.sink`, `wallaby.table`, `wallaby.destination` (when the mapping declares one); one per destination [purged before a fresh backfill](/backfill#purging-before-a-backfill). A root span preceding the run's `backfill` span; status `Error` on fault |
+| `sink.purge` | Internal | `wallaby.sink`, `wallaby.table`, `wallaby.destination` (when the mapping declares one or the sink has a default); one per destination [purged before a fresh backfill](/backfill#purging-before-a-backfill). A root span preceding the run's `backfill` span; status `Error` on fault |
 
 ### `transaction.process` attributes
 
@@ -126,9 +126,10 @@ It runs a scenario covering every span above and exports to an Aspire Dashboard 
 ## Cardinality
 
 Metric attributes are deliberately low-cardinality: `wallaby.slot`, `wallaby.sink`, `wallaby.entity`,
-`wallaby.table`, `wallaby.action`, `wallaby.source`, `wallaby.delivery.outcome`, and
-`wallaby.reselect.outcome` (`healed`/`row_gone`).
+`wallaby.table`, `wallaby.action`, `wallaby.source`, `wallaby.delivery.outcome`,
+`wallaby.reselect.outcome` (`healed`/`row_gone`), and `wallaby.destination` on the transform metric.
 
 Per-row values such as tenant/scope keys, document ids, and per-tenant destinations are **never** used as
-metric attributes as they would make cardinality unbounded. `wallaby.destination` appears only as a **span**
-attribute, where sampling keeps the cost bounded.
+metric attributes as they would make cardinality unbounded. As a metric attribute `wallaby.destination`
+only ever holds a mapping's fixed destination, `(default)` or `(scoped)`; the destination a row actually
+resolved to appears only as a **span** attribute, where sampling keeps the cost bounded.

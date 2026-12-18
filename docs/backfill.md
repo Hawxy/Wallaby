@@ -12,6 +12,8 @@ Backfill loads existing rows into a destination and runs until completion. It ru
 - **New tables** are backfilled on first run (via `AutoBackfillNewTables`, default on).
 - **Version changes** re-backfill an entity when its `WithBackfillVersion` string changes
  Bump it whenever you change a transform's output shape:
+- **New destinations** re-backfill a table when a mapping is added that delivers it somewhere its last
+ backfill didn't reach. See [below](#new-destinations).
 
 ```csharp
 sink.Map<Product>()
@@ -24,9 +26,22 @@ Each entity is versioned and backfilled independently, so reindexing one doesn't
 live stream. Version bumps are also how [embedding-model migrations](/rag#model-migrations) re-embed
 a corpus: encode the model in the version string and bump it with `purgeOnChange: true`.
 
-When an entity is mapped to **several sinks**, backfill state is still per table: bumping *any*
-mapping's version re-snapshots the table, and the snapshot flows through every sink mapped to it.
+When an entity has **several mappings**, backfill state is still per table: bumping *any*
+mapping's version re-snapshots the table, and the snapshot flows through every mapping of it.
 
+### New destinations
+
+Wallaby records which sink destinations each table's last completed backfill was delivered to. When you add
+a mapping that sends an already-backfilled table to a destination outside that set (another sink, or
+another destination on the same sink), the table is backfilled.
+
+- It is governed by `AutoBackfillOnVersionChange`. With that off, the new
+  destination only receives live changes until you request a backfill.
+- The backfill is still per table, so the snapshot is **re-delivered to every mapping of the table**, not
+  just the new one.
+- A backfill that was interrupted with an extra destination starts over, as the new
+  destination missed the chunks already delivered.
+  
 ## Manual backfill
 
 You might want to integrate backfill management as part of a wider backoff solution and run it manually.
@@ -119,9 +134,12 @@ Two caveats:
 
 - **The destination is temporarily incomplete** between the purge and the backfill's completion.
   Don't opt in where an empty index mid-rebuild is worse than stale documents.
-- **Purging is per destination, and backfill is per table.** A destination shared by several tables
-  loses the other tables' documents too, and only the requested table is re-backfilled. Scoped
-  (per-tenant) destinations cannot be enumerated and are skipped with a warning.
+- **Purging is per destination, so it cascades.** When several tables deliver to the destination being
+  purged, every one of them is backfilled again, not just the requested table. The others are queued
+  before the purge runs (even one whose request was cancelled, or whose backfill is mid-run), the
+  destination is purged once, and the leader logs each table it added. Only the shared destination is
+  purged; the other tables' own destinations are left alone, though their snapshot is re-delivered there too.
+- **Scoped (per-tenant) destinations** cannot be enumerated and are skipped with a warning.
 
 ### Ensuring Fresh Changes
 

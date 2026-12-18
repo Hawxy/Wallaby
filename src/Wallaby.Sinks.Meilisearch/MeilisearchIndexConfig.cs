@@ -17,4 +17,12 @@ public sealed class MeilisearchIndexConfig
     /// synonyms, etc. Re-applied on every initialization (idempotent). Null leaves Meilisearch defaults.
     /// </summary>
     public Settings? Settings { get; set; }
+
+    /// <summary>
+    /// Configured attributes a document may leave out without failing
+    /// <see cref="MeilisearchSinkOptions.ValidateConfiguredAttributes"/>. Use it for an index shared by
+    /// several mappings, where an attribute only exists on some of the document shapes. Names match the
+    /// configured attribute exactly, dotted names included.
+    /// </summary>
+    public ISet<string> OptionalAttributes { get; } = new HashSet<string>(StringComparer.Ordinal);
 }

@@ -294,8 +294,11 @@ public class WidenPublicationsTests(PostgresFixture pg)
             });
 
             // A suspension already dropped the managed publications; widening has nothing to do.
-            var ex = await Should.ThrowAsync<InvalidOperationException>(() => client.WidenPublicationsAsync());
+            var ex = await Should.ThrowAsync<WallabySuspendedException>(() => client.WidenPublicationsAsync());
             ex.Message.ShouldContain("suspended");
+            ex.State.State.ShouldBe(WallabySuspensionState.Suspended);
+            // Existing catch blocks for the base type keep working.
+            ex.ShouldBeAssignableTo<InvalidOperationException>();
         }
         finally
         {

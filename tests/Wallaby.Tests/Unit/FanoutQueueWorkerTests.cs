@@ -58,6 +58,8 @@ public class FanoutQueueWorkerTests
         public Task<int> MaxAttemptsAsync(CancellationToken ct) => Task.FromResult(0);
         public Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<BackfillState>>([]);
+        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+            => Task.CompletedTask;
         public INotifySubscription Subscribe() => new NoOpSubscription();
     }
 

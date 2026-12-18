@@ -43,6 +43,7 @@ public static class WallabyTestingServiceCollectionExtensions
                     $"No sink named '{name}' is registered with Wallaby. Registered sinks: {registered}.");
             }
             registration.Factory = _ => replacement;
+            registration.SharedInstance = true;
         });
     }
 

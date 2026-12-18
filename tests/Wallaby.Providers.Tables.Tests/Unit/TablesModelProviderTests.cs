@@ -125,7 +125,7 @@ public class TablesModelProviderTests
         Should.Throw<WallabyConfigurationException>(() => Provider().BuildCapturePlan(new CaptureSpec
         {
             DeclaredEntities = [typeof(Order)],
-            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<LambdaExpression>> { [typeof(Order)] = [navigation] },
+            DeclaredDependencies = new Dictionary<Type, IReadOnlyList<DependencyDeclaration>> { [typeof(Order)] = [new NavigationDependency(navigation)] },
         })).Message.ShouldContain("DependsOn");
     }
 
