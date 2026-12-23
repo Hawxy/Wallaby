@@ -4,6 +4,7 @@ using Wallaby.DependencyInjection;
 using Wallaby.Providers.EntityFrameworkCore;
 using Wallaby.TestInfrastructure;
 using Wallaby.TestInfrastructure.EntityFrameworkCore;
+using Wallaby.Testing;
 using Wallaby.TestModel;
 
 namespace Wallaby.Sinks.Http.Tests.Integration;
@@ -55,6 +56,9 @@ public class EndToEndTests(TestModelPostgresFixture pg)
         await using var names = ReplicationScope.Unique(pg.ConnectionString);
         await using var receiver = new WebhookReceiver(SigningSecret);
         await using var node = await WallabyTestNode.StartAsync(BuildServices(names, receiver.Endpoint));
+
+        // A row committed before the slot exists is only ever backfilled, never streamed as an insert.
+        await WallabyReadiness.WaitForStreamingAsync(node.Services);
 
         var categoryId = await Db.AddCategoryAsync();
         var id = await Db.AddProductAsync(categoryId, $"e2e_{names.Suffix}");
