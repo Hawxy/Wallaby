@@ -41,7 +41,7 @@ public sealed class DocumentKey : IEquatable<DocumentKey>
     }
 
     // Byte arrays (bytea keys) compare by content; every other key value by its own Equals.
-    private static bool ValueEquals(object? left, object? right)
+    internal static bool ValueEquals(object? left, object? right)
         => left is byte[] a && right is byte[] b ? a.AsSpan().SequenceEqual(b) : Equals(left, right);
 
     /// <inheritdoc />

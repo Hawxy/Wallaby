@@ -41,7 +41,8 @@ with a `DbContext` built for that scope. Backfill operations flow through the sa
 Deletes never reach a transform, but a **scoped destination** still needs the scope key to target the
 right destination, and a default delete only carries the primary key. So `ScopedDestination` marks its
 table to require **`REPLICA IDENTITY FULL`**. With full replica identity the old-row values carry
-the scope key on delete. Enrichment-only scoping (`ScopedBy` without `ScopedDestination`) has no such
+the scope key on delete. It also lets Wallaby remove the document from the old destination when a row moves
+to [another tenant](/mappings#when-an-id-changes). Enrichment-only scoping (`ScopedBy` without `ScopedDestination`) has no such
 requirement, since non-delete changes carry the full new row.
 
 Apply the DDL through your EF migrations with

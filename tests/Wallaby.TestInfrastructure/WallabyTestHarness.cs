@@ -308,7 +308,7 @@ public sealed class WallabyTestHarness : IAsyncDisposable
 
         var reselector = ReselectUnavailableValues ? new RowReselector(_dataSource, _model!) : null;
         _pipeline = new WallabyPipeline(
-            _stream, new ChangeEventFactory(_materializer!, reselector, NullLogger.Instance, Instrumentation),
+            _stream, new ChangeEventFactory(_materializer!, reselector, NullLogger.Instance, Instrumentation, _model),
             router, new SinkDispatcher(_sinks, NullLogger.Instance, Instrumentation, SinkRetry),
             new PostgresCheckpointStore(_dataSource), Names.Slot, NullLogger.Instance,
             MaxBatchSize, KeepaliveInterval, _coordinator, _dependentResolver, _fanoutQueue, Instrumentation,

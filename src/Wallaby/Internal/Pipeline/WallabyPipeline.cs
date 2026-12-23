@@ -327,13 +327,12 @@ internal sealed class WallabyPipeline(
                 sawDependentChange = true;
             }
 
-            var changeEvent = await changeEventFactory.CreateAsync(raw, ct);
-            if (changeEvent is null)
+            var added = page.Count;
+            await changeEventFactory.AppendAsync(raw, page, ct);
+            for (; added < page.Count; added++)
             {
-                continue;
+                _instr.RecordChange(slotName, page[added].Action, backfill: false);
             }
-            _instr.RecordChange(slotName, changeEvent.Action, backfill: false);
-            page.Add(changeEvent);
 
             if (page.Count >= maxBatchSize)
             {
@@ -364,7 +363,7 @@ internal sealed class WallabyPipeline(
         {
             RecordLiveKeys(page);
         }
-        await DispatchAsync(page, WallabyInstrumentation.SourceLive, ct);
+        await DispatchChunkedAsync(page, WallabyInstrumentation.SourceLive, ct);
     }
 
     // Materialize raw changes into change events, returning whether any change can trigger dependent
@@ -380,11 +379,7 @@ internal sealed class WallabyPipeline(
                 sawDependentChange = true;
             }
 
-            var changeEvent = await changeEventFactory.CreateAsync(raw, ct);
-            if (changeEvent is not null)
-            {
-                appEvents.Add(changeEvent);
-            }
+            await changeEventFactory.AppendAsync(raw, appEvents, ct);
         }
         return sawDependentChange;
     }

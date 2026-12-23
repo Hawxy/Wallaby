@@ -213,6 +213,15 @@ public sealed class TestDatabase(string connectionString)
         await ctx.SaveChangesAsync();
     }
 
+    /// <summary>Update products directly in SQL, for changes EF Core does not allow (such as a primary key).</summary>
+    public async Task UpdateProductsAsync(string assignment, params int[] ids)
+    {
+        await using var ctx = NewContext();
+#pragma warning disable EF1002 // test-authored SQL
+        await ctx.Database.ExecuteSqlRawAsync($"UPDATE products SET {assignment} WHERE \"Id\" = ANY({{0}})", ids);
+#pragma warning restore EF1002
+    }
+
     public async Task DeleteProductAsync(int id)
     {
         await using var ctx = NewContext();

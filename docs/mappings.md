@@ -141,6 +141,19 @@ reads captured columns instead and carries no such requirement.
 Return a tuple for a composite id, e.g. `KeyedBy(p => (p.TenantId, p.Sku))`. When several rows select the
 same id, the last change in commit order wins within a batch.
 
+#### When an id changes
+
+If an update changes a row's primary key, its `KeyedBy` id or its scoped destination, Wallaby deletes the
+document under the old one before writing the new one. A primary key change works under any replica identity.
+The other two read the old row, so they need `REPLICA IDENTITY FULL`, including for the `ChangeEvent` overload
+of `ScopedBy`, where Wallaby only logs a warning when it is missing.
+
+::: warning
+Rows that swap keys or ids in one transaction (only possible with a deferred unique constraint) can still
+lose a document, as the changes look the same as one row moving twice. Request a [backfill](/backfill#manual-backfill)
+after doing that.
+:::
+
 ### Id format
 
 Every sink receives the same canonical id, built from the key values:
