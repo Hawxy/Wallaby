@@ -152,14 +152,24 @@ internal sealed class BackfillScheduler(
         {
             var qualifiedName = table.Table.QualifiedName;
             var state = states.GetValueOrDefault(qualifiedName);
-            var decision = Decide(state, table.TransformVersion, table.PurgeOnVersionChange, options, table.TargetKeys);
+            var decision = Decide(
+                state, table.TransformVersion, table.PurgeOnVersionChange, options, table.TargetKeys, table.TargetVersions);
             if (decision.Action == BackfillAction.Skip)
             {
-                if (state?.Status == BackfillStatus.Completed && NeedsTargetSync(table.TargetKeys, state.CompletedTargets))
+                if (state?.Status == BackfillStatus.Completed)
                 {
-                    // A table completed before destinations were recorded adopts its current set, and
-                    // a destination no mapping delivers to any more is forgotten.
-                    await store.SetTargetsAsync(qualifiedName, table.TargetKeys, ct);
+                    // A table completed before destinations or versions were recorded adopts its current
+                    // ones, and a destination no mapping delivers to any more is forgotten.
+                    var syncTargets = NeedsTargetSync(table.TargetKeys, state.CompletedTargets);
+                    var syncVersions = NeedsVersionSync(state, table);
+                    if (syncTargets || syncVersions)
+                    {
+                        await store.SetTargetsAsync(
+                            qualifiedName,
+                            syncTargets ? table.TargetKeys : state.CompletedTargets ?? [],
+                            syncVersions ? table.TargetVersions : state.TargetVersions,
+                            ct);
+                    }
                 }
                 continue;
             }
@@ -185,19 +195,35 @@ internal sealed class BackfillScheduler(
 
             try
             {
+                // The tables before this one can have run for hours, so the row may have been requested or
+                // cancelled since the pass decided. Such a change wins, and the next pass acts on it.
+                var planned = states.GetValueOrDefault(qualifiedName);
+                bool current;
                 if (decision.Action == BackfillAction.Fresh)
                 {
                     // Reset the cursor so the coordinator starts from the beginning. The save clears a
                     // durable purge mark, so a resumed backfill never purges away its own delivered chunks.
-                    await store.SaveAsync(
+                    current = await store.TryStartAsync(
                         new BackfillState(
                             qualifiedName, BackfillStatus.InProgress, table.TransformVersion, 0,
                             DateTimeOffset.UtcNow)
                         {
                             EstimatedRows = estimator is null ? null : await estimator.EstimateAsync(table.Table, ct),
                             RunTargets = table.TargetKeys,
+                            TargetVersions = table.TargetVersions,
                         },
-                        ct);
+                        planned, ct);
+                }
+                else
+                {
+                    var now = await store.GetAsync(qualifiedName, ct);
+                    current = now?.Status == planned?.Status && now?.UpdatedAt == planned?.UpdatedAt;
+                }
+                if (!current)
+                {
+                    logger.BackfillSuperseded(qualifiedName);
+                    TrackRetry(DateTimeOffset.UtcNow);
+                    continue;
                 }
 
                 logger.BackfillScheduled(decision.Action, qualifiedName, table.TransformVersion);
@@ -255,6 +281,15 @@ internal sealed class BackfillScheduler(
             // documents are about to be removed.
             await store.RequestAsync(qualifiedName, purge: false, ct);
             logger.BackfillRequestedForSharedPurge(qualifiedName);
+            var requested = await store.GetAsync(qualifiedName, ct);
+            if (requested is not { Status: BackfillStatus.Requested, Purge: false })
+            {
+                // Cancelled again, or its own purge is due as well: the next pass decides.
+                plans.Remove(qualifiedName);
+                trackRetry(DateTimeOffset.UtcNow);
+                continue;
+            }
+            states[qualifiedName] = requested;
             plans[qualifiedName] = new BackfillDecision(BackfillAction.Fresh, Purge: false);
         }
 
@@ -306,23 +341,42 @@ internal sealed class BackfillScheduler(
             ? current.Count > 0
             : Covers(recordedTargets, current) && recordedTargets.Count != current.Count;
 
+    // The same rule for versions. A changed version is left alone too: it is a backfill that is switched off.
+    private static bool NeedsVersionSync(BackfillState state, BackfillTable table)
+        => table.TargetVersions is { } current
+           && !VersionChanged(state, table.TransformVersion, current)
+           && (state.TargetVersions is not { } recorded
+               || (recorded.Count != current.Count && current.Keys.All(recorded.ContainsKey)));
+
+    // A destination on one side only is a mapping added (a target backfill's business) or removed (nothing to
+    // redo). Without per-destination versions on both sides the composites are compared.
+    private static bool VersionChanged(
+        BackfillState state, string? declaredVersion, IReadOnlyDictionary<string, string?>? currentVersions)
+        => currentVersions is null || state.TargetVersions is not { } recorded
+            ? state.TransformVersion != declaredVersion
+            : currentVersions.Any(v => recorded.TryGetValue(v.Key, out var version) && version != v.Value);
+
     /// <summary>
     /// Pure decision used by the scheduler (separated for testability). <paramref name="currentTargets"/>
-    /// are the destinations the table's mappings deliver to now; with no current set the destinations
-    /// play no part.
+    /// are the destinations the table's mappings deliver to now, and <paramref name="currentVersions"/> their
+    /// declared versions; with no current set the destinations play no part.
     /// </summary>
     public static BackfillDecision Decide(
         BackfillState? state, string? declaredVersion, bool purgeOnVersionChange, BackfillSchedulerOptions options,
-        IReadOnlyList<string>? currentTargets = null)
+        IReadOnlyList<string>? currentTargets = null, IReadOnlyDictionary<string, string?>? currentVersions = null)
     {
         if (state is null)
         {
             return new(options.AutoBackfillNewTables ? BackfillAction.Fresh : BackfillAction.Skip, Purge: false);
         }
 
+        var versionChanged = options.AutoBackfillOnVersionChange
+            && VersionChanged(state, declaredVersion, currentVersions);
         return state.Status switch
         {
             BackfillStatus.Requested => new(BackfillAction.Fresh, state.Purge),
+            // The chunks already delivered carry the old version, so the run starts over.
+            BackfillStatus.InProgress when versionChanged => new(BackfillAction.Fresh, purgeOnVersionChange),
             // A destination added mid-run missed the chunks already delivered, so the run starts over.
             // So does a run with no recorded destinations, which cannot show what it has reached.
             BackfillStatus.InProgress when currentTargets is { Count: > 0 }
@@ -335,7 +389,7 @@ internal sealed class BackfillScheduler(
             BackfillStatus.Cancelled => new(BackfillAction.Skip, Purge: false),
             // A version-change Fresh fires from a Completed row (its flag is false; completion clears
             // it), so the purge intent comes from the mappings' opt-in.
-            BackfillStatus.Completed when options.AutoBackfillOnVersionChange && state.TransformVersion != declaredVersion
+            BackfillStatus.Completed when versionChanged
                 => new(BackfillAction.Fresh, state.Purge || purgeOnVersionChange),
             // A destination no completed backfill has reached is empty, so nothing is purged for it.
             // With nothing recorded the table predates the record and adopts its current set instead.
@@ -354,6 +408,9 @@ internal static partial class BackfillSchedulerLog
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Backfill requested for {Table}: it shares a sink destination that is about to be purged for another table's backfill.")]
     internal static partial void BackfillRequestedForSharedPurge(this ILogger logger, string table);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "The backfill state of {Table} was changed by a request or cancellation while this pass was running; the next pass serves it.")]
+    internal static partial void BackfillSuperseded(this ILogger logger, string table);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "{Count} manual backfill request(s) observed; running a scheduler pass.")]
     internal static partial void BackfillRequestsObserved(this ILogger logger, int count);

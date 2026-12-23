@@ -56,6 +56,48 @@ public class SlotLossRecoveryTests(TestModelPostgresFixture pg)
         }
     }
 
+    [Test]
+    public async Task A_crash_between_recreating_the_slot_and_the_repair_still_repairs()
+    {
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+
+        var firstCapture = new CaptureSink();
+        int categoryId, firstId;
+        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, firstCapture)))
+        {
+            await WallabyReadiness.WaitForStreamingAsync(node.Services);
+            categoryId = await Db.AddCategoryAsync();
+            firstId = await Db.AddProductAsync(categoryId, $"before_{names.Suffix}");
+            await firstCapture.WaitForDocumentsAsync([firstId.ToString()]);
+        }
+
+        await DropSlotAsync(names.Slot);
+        var missedId = await Db.AddProductAsync(categoryId, $"missed_{names.Suffix}");
+
+        // What a leader that died right after creating the slot leaves behind: the marked registry row and
+        // a slot whose consistent point was never recorded.
+        await using (var conn = new NpgsqlConnection(pg.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await PgExec.ExecuteAsync(
+                conn, "UPDATE wallaby.slot_registry SET recreate_pending = true WHERE slot_name = @s", default, ("s", names.Slot));
+            await PgExec.ExecuteAsync(
+                conn, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
+        }
+
+        var secondCapture = new CaptureSink();
+        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, secondCapture)))
+        {
+            await secondCapture.WaitForDocumentsAsync([firstId.ToString(), missedId.ToString()]);
+        }
+
+        await using var check = new NpgsqlConnection(pg.ConnectionString);
+        await check.OpenAsync();
+        (await PgExec.ScalarBoolAsync(
+            check, "SELECT recreate_pending FROM wallaby.slot_registry WHERE slot_name = @s", default, ("s", names.Slot)))
+            .ShouldBeFalse();
+    }
+
     private ServiceCollection BuildServices(WallabyNames names, CaptureSink capture)
     {
         var services = new ServiceCollection();

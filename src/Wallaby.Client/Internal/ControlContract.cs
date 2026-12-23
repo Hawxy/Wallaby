@@ -22,7 +22,7 @@ internal static class ControlContract
     /// aliases it (<c>StateSchemaMigrations.CurrentVersion</c>). Version 5 is the oldest schema any
     /// deployment carries, so nothing branches on (or gates against) anything older.
     /// </summary>
-    public const int SchemaVersion = 11;
+    public const int SchemaVersion = 12;
 
     /// <summary>
     /// The oldest schema the client's state-changing operations work against (every one except resume,

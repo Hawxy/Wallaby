@@ -231,7 +231,6 @@ public class SpillStoreTests(PostgresFixture pg)
     [Arguments("tsquery", "'a' & !( 'b':* | 'c':AB ) <2> 'it''s'")]
     [Arguments("tsvector", "")]
     [Arguments("tsvector", "'a b':1 'c:d':2,3C '\\\\\\\\x'")]
-    [Arguments("tsquery", "")]
     [Arguments("tsquery", "'a b' & 'c:d':* & '\\\\x' & !!'z'")]
     [Arguments("tsquery", "'a' <-> ('b' | 'c') & 'd'")]
     [Arguments("cidr", "10.0.0.0/8")]

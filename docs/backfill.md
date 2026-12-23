@@ -27,7 +27,9 @@ live stream. Version bumps are also how [embedding-model migrations](/rag#model-
 a corpus: encode the model in the version string and bump it with `purgeOnChange: true`.
 
 When an entity has **several mappings**, backfill state is still per table: bumping *any*
-mapping's version re-snapshots the table, and the snapshot flows through every mapping of it.
+mapping's version re-snapshots the table, and the snapshot flows through every mapping of it. Versions are
+compared per destination, so moving one mapping to a version that another one already has still counts as a bump.
+If the version changes while a backfill is part way through, that backfill starts over.
 
 ### New destinations
 

@@ -84,21 +84,23 @@ internal sealed class WallabyComponents : IAsyncDisposable
                 {
                     backfillByTable[captured.QualifiedName] = entry = new BackfillTableAccumulator(captured);
                 }
-                if (registration.BackfillVersion is not null)
-                {
-                    entry.Versions.Add(registration.BackfillVersion);
-                }
                 entry.PurgeOnVersionChange |= registration.PurgeOnBackfillVersionChange;
-                entry.Targets.Add(new SinkPurgeTarget(
-                    sink.Name, SinkDestinations.Resolve(instance, registration.Destination),
-                    registration.DestinationSelector is not null));
+                entry.Mappings.Add((
+                    new SinkPurgeTarget(
+                        sink.Name, SinkDestinations.Resolve(instance, registration.Destination),
+                        registration.DestinationSelector is not null),
+                    registration.BackfillVersion));
             }
         }
         var backfillTables = backfillByTable.Values
             .Select(v => new BackfillTable(
-                v.Table, BackfillVersioning.Compose(v.Versions), v.PurgeOnVersionChange,
+                v.Table, BackfillVersioning.Compose(v.Mappings.Select(m => m.Version).OfType<string>()),
+                v.PurgeOnVersionChange,
                 // Record equality dedupes: two mappings on the same sink+destination purge once.
-                v.Targets.Distinct().ToArray()))
+                v.Mappings.Select(m => m.Target).Distinct().ToArray())
+            {
+                TargetVersions = BackfillVersioning.ByTarget(v.Mappings),
+            })
             .ToList();
 
         var backfillStore = new PostgresBackfillStore(dataSource.Source);
@@ -169,9 +171,8 @@ internal sealed class WallabyComponents : IAsyncDisposable
     private sealed class BackfillTableAccumulator(CapturedTable table)
     {
         public CapturedTable Table { get; } = table;
-        public List<string> Versions { get; } = [];
         public bool PurgeOnVersionChange { get; set; }
-        public List<SinkPurgeTarget> Targets { get; } = [];
+        public List<(SinkPurgeTarget Target, string? Version)> Mappings { get; } = [];
     }
 }
 

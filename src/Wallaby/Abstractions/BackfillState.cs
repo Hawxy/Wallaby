@@ -76,6 +76,12 @@ public sealed record BackfillState(
     internal IReadOnlyList<string>? CompletedTargets { get; init; }
 
     /// <summary>
+    /// The backfill version each destination's mapping declared when the current or last run started, by
+    /// destination; null when none is recorded.
+    /// </summary>
+    internal IReadOnlyDictionary<string, string?>? TargetVersions { get; init; }
+
+    /// <summary>
     /// The planner's row estimate for the table (partitions summed) when the current run started fresh;
     /// null when unknown (never analysed, or the row predates this column). Compare with
     /// <see cref="RowsCopied"/> for progress; it is an estimate, so the final count may differ.

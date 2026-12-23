@@ -238,6 +238,10 @@ internal sealed class LeaderSession(
             var selfConfig = await components.SelfConfigurator.EnsureConfiguredAsync(
                 components.Model, ct, widenPublications);
             await RepairSlotGapAsync(selfConfig, ct);
+            if (selfConfig.SlotRecreated)
+            {
+                await SlotProvisioner.ConfirmRecreationAsync(dataSource.Source, options.SlotName, ct);
+            }
             await InitializeSinksAsync(ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

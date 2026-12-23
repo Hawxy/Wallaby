@@ -47,7 +47,8 @@ public class FanoutQueueWorkerTests
     private sealed class FakeBackfillStore : IBackfillStateStore
     {
         public Task<BackfillState?> GetAsync(string t, CancellationToken ct) => Task.FromResult<BackfillState?>(null);
-        public Task SaveAsync(BackfillState state, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> TryStartAsync(BackfillState state, BackfillState? expected, CancellationToken ct)
+            => Task.FromResult(true);
         public Task SaveProgressAsync(string t, BackfillStatus s, string? c, long r, CancellationToken ct)
             => Task.CompletedTask;
         public Task RequestAsync(string t, bool purge, CancellationToken ct) => Task.CompletedTask;
@@ -60,7 +61,8 @@ public class FanoutQueueWorkerTests
         public Task<int> MaxAttemptsAsync(CancellationToken ct) => Task.FromResult(0);
         public Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<BackfillState>>([]);
-        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+        public Task SetTargetsAsync(
+            string t, IReadOnlyCollection<string> targets, IReadOnlyDictionary<string, string?>? versions, CancellationToken ct)
             => Task.CompletedTask;
         public INotifySubscription Subscribe() => new NoOpSubscription();
     }

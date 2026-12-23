@@ -8,11 +8,12 @@ internal interface IBackfillStateStore
     Task<BackfillState?> GetAsync(string tableQualifiedName, CancellationToken ct);
 
     /// <summary>
-    /// Unconditionally write a full state row: the scheduler's fresh-run transition, which stamps the
-    /// declared transform version, clears any pending purge mark, and resets the failure ledger
-    /// (attempts, backoff, last error).
+    /// Write a full state row: the scheduler's fresh-run transition, which stamps the declared transform
+    /// version, clears any pending purge mark, and resets the failure ledger (attempts, backoff, last
+    /// error). Returns false, changing nothing, unless the row is still as <paramref name="expected"/> read
+    /// it (null for no row), so a request or cancellation made since is not overwritten.
     /// </summary>
-    Task SaveAsync(BackfillState state, CancellationToken ct);
+    Task<bool> TryStartAsync(BackfillState state, BackfillState? expected, CancellationToken ct);
 
     /// <summary>
     /// Write a running backfill's progress (status, cursor, row count) and nothing else: the transform
@@ -52,7 +53,7 @@ internal interface IBackfillStateStore
     Task<DateTimeOffset> FailAsync(string tableQualifiedName, string error, CancellationToken ct);
 
     /// <summary>
-    /// Reset the table's failure ledger after a successful run (a fresh-run <see cref="SaveAsync"/>
+    /// Reset the table's failure ledger after a successful run (a fresh-run <see cref="TryStartAsync"/>
     /// resets it too; this covers a resumed run completing).
     /// </summary>
     Task ClearFailureAsync(string tableQualifiedName, CancellationToken ct);
@@ -67,9 +68,12 @@ internal interface IBackfillStateStore
 
     /// <summary>
     /// Record <paramref name="targets"/> as the destinations the table's last completed backfill
-    /// delivered to, outside a run (a completing run records its own). The table's state row must exist.
+    /// delivered to, and <paramref name="versions"/> as their backfill versions, outside a run (a completing
+    /// run records its own). The table's state row must exist.
     /// </summary>
-    Task SetTargetsAsync(string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct);
+    Task SetTargetsAsync(
+        string tableQualifiedName, IReadOnlyCollection<string> targets, IReadOnlyDictionary<string, string?>? versions,
+        CancellationToken ct);
 
     /// <summary>
     /// Open a subscription the scheduler waits on between passes, so it wakes the moment a backfill is

@@ -1,6 +1,7 @@
 using Npgsql;
 using Wallaby.Abstractions;
 using Wallaby.Client.Internal;
+using Wallaby.Internal.Backfill;
 
 namespace Wallaby.Internal.State;
 
@@ -12,7 +13,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets FROM wallaby.backfill_state WHERE table_qualified = @t",
+            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets, target_versions FROM wallaby.backfill_state WHERE table_qualified = @t",
             connection);
         cmd.Parameters.AddWithValue("t", tableQualifiedName);
 
@@ -25,7 +26,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets FROM wallaby.backfill_state",
+            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets, target_versions FROM wallaby.backfill_state",
             connection);
 
         var results = new List<BackfillState>();
@@ -37,7 +38,7 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         return results;
     }
 
-    public async Task SaveAsync(BackfillState state, CancellationToken ct)
+    public async Task<bool> TryStartAsync(BackfillState state, BackfillState? expected, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
@@ -45,8 +46,8 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         // fresh progress ledger (estimate and start time).
         await using var cmd = new NpgsqlCommand(
             """
-            INSERT INTO wallaby.backfill_state (table_qualified, status, transform_version, cursor_json, rows_copied, purge, updated_at, estimated_rows, started_at, run_targets)
-            VALUES (@t, @s, @v, @c::jsonb, @r, @p, now(), @e, now(), @rt)
+            INSERT INTO wallaby.backfill_state (table_qualified, status, transform_version, cursor_json, rows_copied, purge, updated_at, estimated_rows, started_at, run_targets, target_versions)
+            VALUES (@t, @s, @v, @c::jsonb, @r, @p, now(), @e, now(), @rt, @tv::jsonb)
             ON CONFLICT (table_qualified) DO UPDATE
                 SET status = EXCLUDED.status,
                     transform_version = EXCLUDED.transform_version,
@@ -59,7 +60,9 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
                     last_error = NULL,
                     estimated_rows = EXCLUDED.estimated_rows,
                     started_at = EXCLUDED.started_at,
-                    run_targets = EXCLUDED.run_targets
+                    run_targets = EXCLUDED.run_targets,
+                    target_versions = EXCLUDED.target_versions
+                WHERE backfill_state.status = @expected_status AND backfill_state.updated_at = @expected_at
             """,
             connection);
         cmd.Parameters.AddWithValue("t", state.TableQualifiedName);
@@ -73,7 +76,11 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         {
             TypedValue = state.RunTargets?.ToArray(),
         });
-        await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.AddWithValue("tv", ToJson(state.TargetVersions));
+        // With no expected row these are null, which matches nothing: only the insert can win.
+        cmd.Parameters.Add(new NpgsqlParameter<string?>("expected_status", expected?.Status.ToString()));
+        cmd.Parameters.Add(new NpgsqlParameter<DateTime?>("expected_at", expected?.UpdatedAt.UtcDateTime));
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
     }
 
     public async Task SaveProgressAsync(
@@ -176,17 +183,22 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
     }
 
     public async Task SetTargetsAsync(
-        string tableQualifiedName, IReadOnlyCollection<string> targets, CancellationToken ct)
+        string tableQualifiedName, IReadOnlyCollection<string> targets, IReadOnlyDictionary<string, string?>? versions,
+        CancellationToken ct)
     {
         await using var cmd = dataSource.CreateCommand(
-            "UPDATE wallaby.backfill_state SET completed_targets = @targets WHERE table_qualified = @t");
+            "UPDATE wallaby.backfill_state SET completed_targets = @targets, target_versions = @tv::jsonb WHERE table_qualified = @t");
         cmd.Parameters.AddWithValue("t", tableQualifiedName);
         cmd.Parameters.Add(new NpgsqlParameter<string[]?>("targets", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text)
         {
             TypedValue = targets.Count == 0 ? null : [.. targets],
         });
+        cmd.Parameters.AddWithValue("tv", ToJson(versions));
         await cmd.ExecuteNonQueryAsync(ct);
     }
+
+    private static object ToJson(IReadOnlyDictionary<string, string?>? versions)
+        => versions is null ? DBNull.Value : BackfillVersioning.Serialize(versions);
 
     public INotifySubscription Subscribe()
         => new PostgresChannelSubscription(dataSource, WallabySchema.BackfillNotifyChannel);
@@ -216,6 +228,9 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
             StartedAt = startedAt,
             RunTargets = reader.IsDBNull(columnOffset + 11) ? null : reader.GetFieldValue<string[]>(columnOffset + 11),
             CompletedTargets = reader.IsDBNull(columnOffset + 12) ? null : reader.GetFieldValue<string[]>(columnOffset + 12),
+            TargetVersions = reader.IsDBNull(columnOffset + 13)
+                ? null
+                : BackfillVersioning.Deserialize(reader.GetString(columnOffset + 13)),
         };
     }
 }

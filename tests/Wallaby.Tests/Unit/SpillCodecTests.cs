@@ -254,6 +254,18 @@ public class SpillCodecTests
         round.OldValues![1].Value.ShouldBeNull();
     }
 
+    [Test]
+    public void An_empty_tsquery_round_trips()
+    {
+        var change = new RawChange
+        {
+            RelationId = 1, Schema = "public", TableName = "t", Action = ChangeAction.Insert,
+            NewValues = [new RawColumn { ColumnName = "q", Value = new NpgsqlTsQueryEmpty() }],
+        };
+
+        RoundTrip(change).NewValues[0].Value.ShouldBeOfType<NpgsqlTsQueryEmpty>();
+    }
+
     private readonly record struct Opaque(int Value)
     {
         [System.Text.Json.Serialization.JsonIgnore] public int Value { get; init; } = Value;

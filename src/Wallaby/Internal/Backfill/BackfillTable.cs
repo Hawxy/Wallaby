@@ -38,4 +38,7 @@ internal sealed record BackfillTable(
 {
     /// <summary>The distinct keys of <see cref="PurgeTargets"/>.</summary>
     public IReadOnlyList<string> TargetKeys { get; } = [.. PurgeTargets.Select(t => t.Key).Distinct(StringComparer.Ordinal)];
+
+    /// <summary>The declared version of each target; null compares <see cref="TransformVersion"/> instead.</summary>
+    public IReadOnlyDictionary<string, string?>? TargetVersions { get; init; }
 }

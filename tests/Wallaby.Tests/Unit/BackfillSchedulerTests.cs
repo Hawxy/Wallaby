@@ -65,6 +65,38 @@ public class BackfillSchedulerTests
     }
 
     [Test]
+    public void In_progress_at_another_version_starts_over()
+    {
+        Decide(State(BackfillStatus.InProgress, "v1"), "v2")
+            .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: false));
+        Decide(State(BackfillStatus.InProgress, "v1"), "v2", purgeOnVersionChange: true)
+            .ShouldBe(new BackfillDecision(BackfillAction.Fresh, Purge: true));
+        Decide(State(BackfillStatus.InProgress, "v1"), "v2", new BackfillSchedulerOptions { AutoBackfillOnVersionChange = false })
+            .ShouldBe(new BackfillDecision(BackfillAction.Resume, Purge: false));
+    }
+
+    [Test]
+    public void Versions_are_compared_per_destination_when_recorded()
+    {
+        static BackfillAction ActionFor(Dictionary<string, string?>? recorded, Dictionary<string, string?> current)
+            => BackfillScheduler.Decide(
+                State(BackfillStatus.Completed, "v1+v2") with { TargetVersions = recorded }, "v1+v2",
+                purgeOnVersionChange: false, new BackfillSchedulerOptions(), currentTargets: null, current).Action;
+
+        var current = new Dictionary<string, string?> { ["a"] = "v2", ["b"] = "v2", ["c"] = "v1" };
+
+        ActionFor(new() { ["a"] = "v1", ["b"] = "v2", ["c"] = "v1" }, current).ShouldBe(BackfillAction.Fresh);
+        ActionFor(new() { ["a"] = null, ["b"] = "v2", ["c"] = "v1" }, current).ShouldBe(BackfillAction.Fresh);
+        ActionFor(new(current), current).ShouldBe(BackfillAction.Skip);
+
+        // Mappings added or removed are not version changes.
+        ActionFor(new() { ["b"] = "v2", ["removed"] = "v9" }, current).ShouldBe(BackfillAction.Skip);
+
+        // Nothing recorded: the composite, equal here, decides.
+        ActionFor(null, current).ShouldBe(BackfillAction.Skip);
+    }
+
+    [Test]
     public void Completed_same_version_is_skipped()
     {
         Decide(State(BackfillStatus.Completed, "v1"), "v1").Action.ShouldBe(BackfillAction.Skip);
@@ -138,13 +170,34 @@ public class BackfillSchedulerTests
         public List<string> Failed { get; } = [];
         public DateTimeOffset NextAttempt { get; } = DateTimeOffset.UtcNow.AddSeconds(5);
 
-        public Task<BackfillState?> GetAsync(string t, CancellationToken ct) => Task.FromResult(stateFor(t));
-        public Task SaveAsync(BackfillState state, CancellationToken ct)
+        /// <summary>Runs before each table starts, standing in for a request or cancellation made mid-pass.</summary>
+        public Action<string, Dictionary<string, BackfillState?>>? BeforeStart { get; init; }
+
+        private readonly Dictionary<string, BackfillState?> _rows = [];
+
+        private BackfillState? RowOf(string t)
         {
+            if (!_rows.TryGetValue(t, out var row))
+            {
+                _rows[t] = row = stateFor(t);
+            }
+            return row;
+        }
+
+        public Task<BackfillState?> GetAsync(string t, CancellationToken ct) => Task.FromResult(RowOf(t));
+        public Task<bool> TryStartAsync(BackfillState state, BackfillState? expected, CancellationToken ct)
+        {
+            BeforeStart?.Invoke(state.TableQualifiedName, _rows);
+            var row = RowOf(state.TableQualifiedName);
+            if (row?.Status != expected?.Status || row?.UpdatedAt != expected?.UpdatedAt)
+            {
+                return Task.FromResult(false);
+            }
+            _rows[state.TableQualifiedName] = state;
             Saved.Add(state.TableQualifiedName);
             SavedStates.Add(state);
             Events.Add($"save {state.TableQualifiedName}");
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
         public Task<DateTimeOffset> FailAsync(string t, string error, CancellationToken ct)
         {
@@ -157,6 +210,8 @@ public class BackfillSchedulerTests
         public Task RequestAsync(string t, bool purge, CancellationToken ct)
         {
             Events.Add($"request {t} purge={purge}");
+            _rows[t] = new BackfillState(
+                t, BackfillStatus.Requested, "v1", RowsCopied: 0, DateTimeOffset.UtcNow, purge || RowOf(t)?.Purge == true);
             return Task.CompletedTask;
         }
         public Task<bool> CancelRequestAsync(string t, CancellationToken ct) => Task.FromResult(false);
@@ -166,11 +221,14 @@ public class BackfillSchedulerTests
             => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<BackfillState>>(
-                MappedTables.Select(stateFor).OfType<BackfillState>()
+                MappedTables.Select(RowOf).OfType<BackfillState>()
                     .Select(s => s with { CompletedTargets = Recorded.GetValueOrDefault(s.TableQualifiedName) })
                     .ToList());
-        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+        public Dictionary<string, IReadOnlyDictionary<string, string?>?> RecordedVersions { get; } = [];
+        public Task SetTargetsAsync(
+            string t, IReadOnlyCollection<string> targets, IReadOnlyDictionary<string, string?>? versions, CancellationToken ct)
         {
+            RecordedVersions[t] = versions;
             Events.Add($"targets {t} [{string.Join(",", targets)}]");
             return Task.CompletedTask;
         }
@@ -347,6 +405,70 @@ public class BackfillSchedulerTests
         // The run itself fails (no database), so nothing is recorded as delivered.
         store.Events.ShouldBe(["save public.products"]);
         store.SavedStates.Single().RunTargets.ShouldBe(["search/products", "search/all"]);
+    }
+
+    [Test]
+    public async Task A_completed_table_without_recorded_versions_adopts_them_without_a_backfill()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Completed));
+        store.Recorded["public.products"] = ["search/products"];
+        var versions = new Dictionary<string, string?> { ["search/products"] = "v1" };
+        var scheduler = SchedulerFor(
+            store, out var dataSource,
+            tables: [Mapped("products", Target("search", "products")) with { TargetVersions = versions }]);
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Events.ShouldBe(["targets public.products [search/products]"]);
+        store.RecordedVersions["public.products"].ShouldBe(versions);
+    }
+
+    // ---- changes made while a pass runs ----
+
+    [Test]
+    public async Task A_table_cancelled_while_the_pass_runs_does_not_start()
+    {
+        var store = new RecordingStore(t => Row(t, BackfillStatus.Requested))
+        {
+            BeforeStart = (t, rows) =>
+            {
+                if (t == "public.products")
+                {
+                    rows["public.orders"] = Row("public.orders", BackfillStatus.Cancelled) with { UpdatedAt = DateTimeOffset.MaxValue };
+                }
+            },
+        };
+        var scheduler = SchedulerFor(store, out var dataSource);
+        await using var _ = dataSource;
+
+        await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Saved.ShouldBe(["public.products"]);
+        store.Failed.ShouldBe(["public.products"]);
+    }
+
+    [Test]
+    public async Task A_purge_requested_while_the_pass_runs_is_left_for_the_next_pass()
+    {
+        var store = new RecordingStore(t => t == "public.products" ? Row(t, BackfillStatus.Requested) : Row(t, BackfillStatus.InProgress))
+        {
+            BeforeStart = (t, rows) =>
+            {
+                if (t == "public.products")
+                {
+                    rows["public.orders"] = Row("public.orders", BackfillStatus.Requested, purge: true) with { UpdatedAt = DateTimeOffset.MaxValue };
+                }
+            },
+        };
+        var scheduler = SchedulerFor(store, out var dataSource);
+        await using var _ = dataSource;
+
+        var next = await scheduler.RunDueBackfillsAsync(CancellationToken.None);
+
+        store.Failed.ShouldBe(["public.products"]);
+        (await store.GetAsync("public.orders", CancellationToken.None))!.Purge.ShouldBeTrue();
+        next!.Value.ShouldBeLessThanOrEqualTo(DateTimeOffset.UtcNow);
     }
 
     // ---- purge cascade ----
@@ -544,11 +666,13 @@ public class BackfillSchedulerTests
 
         public Task<bool> CancelRequestAsync(string t, CancellationToken ct) => Task.FromResult(false);
 
-        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+        public Task SetTargetsAsync(
+            string t, IReadOnlyCollection<string> targets, IReadOnlyDictionary<string, string?>? versions, CancellationToken ct)
             => Task.CompletedTask;
         public INotifySubscription Subscribe() => new WaitSignal(Events, onWait);
 
-        public Task SaveAsync(BackfillState state, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> TryStartAsync(BackfillState state, BackfillState? expected, CancellationToken ct)
+            => Task.FromResult(true);
         public Task SaveProgressAsync(string t, BackfillStatus s, string? c, long r, CancellationToken ct)
             => Task.CompletedTask;
         public Task RequestAsync(string t, bool purge, CancellationToken ct) => Task.CompletedTask;
