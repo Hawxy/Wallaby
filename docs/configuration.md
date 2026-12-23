@@ -185,8 +185,8 @@ cdc.UseTransactionSpill(ctx => new S3Spill(ctx.SlotName)); // your own backend
 - **`SpillToDatabase()`** *(default)* is disk-free and zero-config (it works wherever Wallaby
   connects), at the cost of I/O amplification on the source database during large transactions.
 - **`SpillToDisk(path?)`** writes append-only files under the given path (default
-  `%TEMP%/wallaby/<slot>`). It needs a writable path, so it isn't suitable for read-only
-  environments.
+  `%TEMP%/wallaby`), in a subfolder per database and slot. It needs a writable path, so it isn't
+  suitable for read-only environments.
 - **`UseTransactionSpill(...)`** plugs in a custom backend. The factory runs once per leader
   session and should return a fresh instance; Wallaby disposes it when the session ends.
 

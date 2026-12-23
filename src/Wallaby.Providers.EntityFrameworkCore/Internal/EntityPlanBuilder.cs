@@ -4,6 +4,7 @@ using System.Reflection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Internal;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace Wallaby.Providers.EntityFrameworkCore.Internal;
@@ -145,6 +146,7 @@ internal static class EntityPlanBuilder
                     PropertyName = leaf.Path,
                     ClrType = leaf.Property.ClrType,
                     Converter = leaf.Property.GetValueConverter(),
+                    EnumLabels = ResolveEnumLabels(leaf.Property),
                     Slot = slot,
                 };
                 byColumn[plan.ColumnName] = plan;
@@ -155,6 +157,30 @@ internal static class EntityPlanBuilder
                 CollectColumns(child);
             }
         }
+    }
+
+    // The mapping renders each member as 'label'::type, which honors whatever name translator the enum was
+    // mapped with. Mappings that store the enum as a number or through a converter have no labels.
+    private static FrozenDictionary<string, object>? ResolveEnumLabels(IProperty property)
+    {
+        var enumType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+        if (!enumType.IsEnum || property.FindTypeMapping() is not RelationalTypeMapping { Converter: null } mapping)
+        {
+            return null;
+        }
+
+        var labels = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var member in Enum.GetValues(enumType))
+        {
+            var literal = mapping.GenerateSqlLiteral(member);
+            var end = literal.LastIndexOf("'::", StringComparison.Ordinal);
+            if (end <= 0 || literal[0] != '\'')
+            {
+                return null;
+            }
+            labels.TryAdd(literal[1..end].Replace("''", "'", StringComparison.Ordinal), member);
+        }
+        return labels.ToFrozenDictionary(StringComparer.Ordinal);
     }
 
     // The EF constructor binding covers ctor-bound owned/complex types and record entities; a binding
@@ -308,6 +334,9 @@ internal sealed class ColumnPlan
     public required Type ClrType { get; init; }
     public required int Slot { get; init; }
     public ValueConverter? Converter { get; init; }
+
+    /// <summary>Postgres enum label to member, when EF maps the property to a Postgres enum type.</summary>
+    public FrozenDictionary<string, object>? EnumLabels { get; init; }
 }
 
 /// <summary>A post-construction member set from a value-buffer slot.</summary>

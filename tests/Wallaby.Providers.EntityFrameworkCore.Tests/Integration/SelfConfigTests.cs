@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Testcontainers.PostgreSql;
+using Wallaby.Client.Internal;
 using Wallaby.DependencyInjection;
 using Wallaby.Providers.EntityFrameworkCore.Internal;
 using Wallaby.Internal;
@@ -411,5 +412,49 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         await conn.OpenAsync();
         (await PgExec.ScalarStringAsync(conn, "SHOW wal_level", default)).ShouldBe("replica");
         (await PgExec.ScalarStringAsync(conn, "SHOW effective_wal_level", default)).ShouldBe("logical");
+    }
+
+    [Test]
+    public async Task Rejects_a_slot_that_belongs_to_another_database()
+    {
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+        var other = names.Named("other_db");
+        await PgExec.ExecuteAsync(pg.DataSource, $"CREATE DATABASE {PgExec.QuoteIdentifier(other)}", default);
+        var otherConnectionString = new NpgsqlConnectionStringBuilder(pg.ConnectionString)
+        {
+            Database = other, Pooling = false,
+        }.ConnectionString;
+        try
+        {
+            await using (var conn = new NpgsqlConnection(otherConnectionString))
+            {
+                await conn.OpenAsync();
+                await PgExec.ExecuteAsync(
+                    conn, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
+            }
+
+            var ex = await Should.ThrowAsync<WallabyConfigurationException>(
+                () => CreateConfigurator(names.Slot, names.Publication)
+                    .EnsureConfiguredAsync(BuildTestModel(), CancellationToken.None));
+            ex.Message.ShouldContain(other);
+
+            // A suspension drops what this list reports as present, so the other database's slot must not be.
+            await PgExec.ExecuteAsync(
+                pg.DataSource, "INSERT INTO wallaby.slot_registry (slot_name, publication) VALUES (@s, @p)", default,
+                ("s", names.Slot), ("p", names.Publication));
+            (await ControlOperations.ListManagedSlotsAsync(pg.DataSource, default))
+                .Single(s => s.SlotName == names.Slot).ExistsOnServer.ShouldBeFalse();
+        }
+        finally
+        {
+            await PgExec.ExecuteAsync(
+                pg.DataSource, "DELETE FROM wallaby.slot_registry WHERE slot_name = @s", default, ("s", names.Slot));
+            await using (var conn = new NpgsqlConnection(otherConnectionString))
+            {
+                await conn.OpenAsync();
+                await PgExec.ExecuteAsync(conn, "SELECT pg_drop_replication_slot(@s)", default, ("s", names.Slot));
+            }
+            await PgExec.ExecuteAsync(pg.DataSource, $"DROP DATABASE {PgExec.QuoteIdentifier(other)}", default);
+        }
     }
 }

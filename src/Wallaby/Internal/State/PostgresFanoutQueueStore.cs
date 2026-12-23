@@ -60,7 +60,7 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand(
             $"""
-            SELECT table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, attempts, traceparent
+            SELECT table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, attempts, traceparent, requested_at
             FROM wallaby.fanout_queue
             WHERE status IN {DueStatuses} AND next_attempt_at <= now()
             ORDER BY next_attempt_at, requested_at
@@ -88,16 +88,23 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
             connection, "SELECT coalesce(max(attempts), 0) FROM wallaby.fanout_queue", ct);
     }
 
-    public Task MarkInProgressAsync(string tableQualified, string lookupHash, string? startCursorJson, CancellationToken ct)
-        => PgExec.ExecuteAsync(
-            dataSource,
+    public async Task<bool> MarkInProgressAsync(FanoutJobRow job, string? startCursorJson, CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var cmd = new NpgsqlCommand(
             """
             UPDATE wallaby.fanout_queue
             SET status = 'InProgress', cursor_json = @c::jsonb, updated_at = now()
-            WHERE table_qualified = @t AND lookup_hash = @h
+            WHERE table_qualified = @t AND lookup_hash = @h AND status = @s AND requested_at = @r
             """,
-            ct,
-            ("t", tableQualified), ("h", lookupHash), ("c", (object?)startCursorJson ?? DBNull.Value));
+            connection);
+        cmd.Parameters.AddWithValue("t", job.TableQualified);
+        cmd.Parameters.AddWithValue("h", job.LookupHash);
+        cmd.Parameters.AddWithValue("s", job.Status.ToString());
+        cmd.Parameters.AddWithValue("r", job.RequestedAt);
+        cmd.Parameters.AddWithValue("c", (object?)startCursorJson ?? DBNull.Value);
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
 
     public Task SaveProgressAsync(string tableQualified, string lookupHash, string? cursorJson, long rowsCopied, CancellationToken ct)
         => PgExec.ExecuteAsync(
@@ -150,7 +157,7 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, attempts, traceparent FROM wallaby.fanout_queue",
+            "SELECT table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, attempts, traceparent, requested_at FROM wallaby.fanout_queue",
             connection);
 
         var results = new List<FanoutJobRow>();
@@ -172,7 +179,8 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
             reader.IsDBNull(5) ? null : reader.GetString(5),
             reader.GetInt64(6),
             reader.GetInt32(7),
-            reader.IsDBNull(8) ? null : reader.GetString(8));
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.GetDateTime(9));
 
     /// <summary>
     /// The canonical JSON for a lookup set: tuples sorted by their serialized form so the same logical

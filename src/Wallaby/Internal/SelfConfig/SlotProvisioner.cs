@@ -5,7 +5,7 @@ namespace Wallaby.Internal.SelfConfig;
 
 /// <summary>
 /// Creates or adopts a pgoutput logical replication slot and records it in <c>wallaby.slot_registry</c>.
-/// A pre-existing slot of the wrong type fails fast; a server-invalidated slot (wal_status=lost) is
+/// A pre-existing slot of the wrong type or of another database fails fast; a server-invalidated slot (wal_status=lost) is
 /// dropped and recreated.
 /// </summary>
 internal sealed class SlotProvisioner(ILogger logger)
@@ -22,7 +22,16 @@ internal sealed class SlotProvisioner(ILogger logger)
         var existing = await GetSlotAsync(connection, slot, ct);
         if (existing is not null)
         {
-            var (slotType, plugin, walStatus, invalidationReason) = existing.Value;
+            var (slotType, plugin, walStatus, invalidationReason, foreignDatabase) = existing.Value;
+
+            // Slot names are unique per server, not per database. A foreign slot can neither be streamed from
+            // here nor safely dropped.
+            if (foreignDatabase is not null)
+            {
+                throw new WallabyConfigurationException(
+                    $"Replication slot '{slot}' already exists but belongs to database '{foreignDatabase}'. Slot " +
+                    "names are shared by every database on the server; use a different slot name for this one.");
+            }
 
             // Adopting an existing slot requires a pgoutput logical slot; a physical slot or a different
             // output plugin can't serve this purpose, so fail fast.
@@ -64,12 +73,13 @@ internal sealed class SlotProvisioner(ILogger logger)
     }
 
     // invalidation_reason exists from PG17; the jsonb projection reads null on older servers.
-    private static async Task<(string SlotType, string? Plugin, string? WalStatus, string? InvalidationReason)?> GetSlotAsync(
+    private static async Task<(string SlotType, string? Plugin, string? WalStatus, string? InvalidationReason, string? ForeignDatabase)?> GetSlotAsync(
         NpgsqlConnection connection, string slot, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(
             """
-            SELECT slot_type, plugin, wal_status::text, to_jsonb(s) ->> 'invalidation_reason'
+            SELECT slot_type, plugin, wal_status::text, to_jsonb(s) ->> 'invalidation_reason',
+                   CASE WHEN database <> current_database() THEN database END
             FROM pg_replication_slots s WHERE slot_name = @s
             """, connection);
         cmd.Parameters.AddWithValue("s", slot);
@@ -83,7 +93,8 @@ internal sealed class SlotProvisioner(ILogger logger)
         var plugin = reader.IsDBNull(1) ? null : reader.GetString(1);
         var walStatus = reader.IsDBNull(2) ? null : reader.GetString(2);
         var invalidationReason = reader.IsDBNull(3) ? null : reader.GetString(3);
-        return (slotType, plugin, walStatus, invalidationReason);
+        var foreignDatabase = reader.IsDBNull(4) ? null : reader.GetString(4);
+        return (slotType, plugin, walStatus, invalidationReason, foreignDatabase);
     }
 
     private static Task UpsertSlotRegistryAsync(

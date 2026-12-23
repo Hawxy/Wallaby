@@ -415,8 +415,8 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
         due.Traceparent.ShouldBe(triggerId);
 
         // Marking in progress with a cursor makes it a resumable in-progress job.
-        await store.MarkInProgressAsync(
-            due.TableQualified, due.LookupHash, KeysetCodec.SerializeCursor([42], ["id"]), CancellationToken.None);
+        (await store.MarkInProgressAsync(
+            due, KeysetCodec.SerializeCursor([42], ["id"]), CancellationToken.None)).ShouldBeTrue();
         var resumed = await store.GetNextDueAsync(CancellationToken.None);
         resumed!.Status.ShouldBe(FanoutJobStatus.InProgress);
         resumed.CursorJson.ShouldNotBeNull();
@@ -525,7 +525,7 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
 
         await store.EnqueueAsync(spec, CancellationToken.None);
         var job = (await store.GetNextDueAsync(CancellationToken.None))!;
-        await store.MarkInProgressAsync(job.TableQualified, job.LookupHash, null, CancellationToken.None);
+        (await store.MarkInProgressAsync(job, null, CancellationToken.None)).ShouldBeTrue();
 
         // A trigger fires while the job is running: the row re-arms to Requested.
         await store.EnqueueAsync(spec, CancellationToken.None);
@@ -536,5 +536,37 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
         var remaining = await store.ListAsync(CancellationToken.None);
         remaining.Count.ShouldBe(1);
         remaining[0].Status.ShouldBe(FanoutJobStatus.Requested);
+    }
+
+    [Test]
+    public async Task A_stale_read_cannot_claim_a_re_armed_job()
+    {
+        await using (var conn = await pg.DataSource.OpenConnectionAsync())
+        {
+            await new StateSchemaBootstrapper().EnsureAsync(conn, CancellationToken.None);
+        }
+        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
+
+        var store = new PostgresFanoutQueueStore(pg.DataSource);
+        var table = new CapturedTable
+        {
+            EntityClrType = typeof(Product), Schema = "public", TableName = "products", Columns = [], PrimaryKey = [],
+        };
+        var spec = new ScopedFanoutSpec(table, ["category_id"], [new object?[] { 4242 }]);
+
+        // An orphaned in-progress job is read for resuming, then a trigger re-arms it.
+        await store.EnqueueAsync(spec, CancellationToken.None);
+        var requested = (await store.GetNextDueAsync(CancellationToken.None))!;
+        await store.MarkInProgressAsync(
+            requested, KeysetCodec.SerializeCursor([42], ["id"]), CancellationToken.None);
+        var orphan = (await store.GetNextDueAsync(CancellationToken.None))!;
+        await store.EnqueueAsync(spec, CancellationToken.None);
+
+        (await store.MarkInProgressAsync(orphan, orphan.CursorJson, CancellationToken.None)).ShouldBeFalse();
+
+        var current = (await store.GetNextDueAsync(CancellationToken.None))!;
+        current.Status.ShouldBe(FanoutJobStatus.Requested);
+        (await store.MarkInProgressAsync(current, null, CancellationToken.None)).ShouldBeTrue();
+        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
     }
 }

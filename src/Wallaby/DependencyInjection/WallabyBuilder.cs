@@ -234,12 +234,14 @@ public sealed class WallabyBuilder
     /// <summary>
     /// Spill pgoutput v2 streamed (large) transactions to local disk instead of the default database backend.
     /// Lowest source-DB impact and the truest memory bound, but needs a writable <paramref name="directory"/>
-    /// (defaults to a per-slot folder under the OS temp path); mount a writable volume when the container's
-    /// root filesystem is read-only.
+    /// (defaults to the OS temp path); mount a writable volume when the container's root filesystem is
+    /// read-only. Files go into a subfolder per database and slot, so installations can share a directory.
     /// </summary>
     public WallabyBuilder SpillToDisk(string? directory = null)
-        => UseTransactionSpill(ctx => new FileTransactionSpill(
-            directory ?? Path.Combine(Path.GetTempPath(), "wallaby", ctx.SlotName)));
+        => UseTransactionSpill(ctx => new FileTransactionSpill(FileTransactionSpill.ScopedDirectory(
+            directory ?? Path.Combine(Path.GetTempPath(), "wallaby"),
+            ctx.DataSource.ConnectionString,
+            ctx.SlotName)));
 
     /// <summary>
     /// Spill pgoutput v2 streamed (large) transactions to a <c>wallaby.stream_buffer</c> UNLOGGED table on the

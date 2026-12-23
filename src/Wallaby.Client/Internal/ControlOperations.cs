@@ -279,7 +279,8 @@ internal static class ControlOperations
                               AND (pr.prattrs IS NOT NULL OR pr.prqual IS NOT NULL)) AS publication_narrowed,
                     to_jsonb(s) ->> 'invalidation_reason' AS invalidation_reason
              FROM wallaby.slot_registry r
-             LEFT JOIN pg_replication_slots s USING (slot_name)
+             -- Slot names are server-wide: one held by another database is not this installation's slot.
+             LEFT JOIN pg_replication_slots s ON s.slot_name = r.slot_name AND s.database = current_database()
              ORDER BY r.slot_name
              """);
         try

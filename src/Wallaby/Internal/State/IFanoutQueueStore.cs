@@ -26,8 +26,11 @@ internal interface IFanoutQueueStore
     /// </summary>
     Task<int> MaxAttemptsAsync(CancellationToken ct);
 
-    /// <summary>Mark a job <c>InProgress</c> and set its starting cursor (null restarts from the beginning).</summary>
-    Task MarkInProgressAsync(string tableQualified, string lookupHash, string? startCursorJson, CancellationToken ct);
+    /// <summary>
+    /// Mark <paramref name="job"/> <c>InProgress</c> and set its starting cursor (null restarts from the
+    /// beginning). Returns false, changing nothing, when the job was re-armed or removed since it was read.
+    /// </summary>
+    Task<bool> MarkInProgressAsync(FanoutJobRow job, string? startCursorJson, CancellationToken ct);
 
     /// <summary>Persist the resume cursor + running row count for an in-progress job (status untouched).</summary>
     Task SaveProgressAsync(string tableQualified, string lookupHash, string? cursorJson, long rowsCopied, CancellationToken ct);

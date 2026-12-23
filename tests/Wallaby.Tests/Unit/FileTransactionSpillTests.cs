@@ -180,4 +180,42 @@ public class FileTransactionSpillTests
     {
         try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
     }
+
+    [Test]
+    public async Task Read_fails_when_the_file_was_removed_or_replaced()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "wallaby-spill-test", Guid.NewGuid().ToString("N"));
+        var spill = new FileTransactionSpill(dir);
+        try
+        {
+            await spill.AppendAsync(42, 42, Change(0, "a"), default);
+            await spill.AppendAsync(42, 42, Change(1, "b"), default);
+            (await ReadAllAsync(spill, 42)).Count.ShouldBe(2); // closes the writer
+
+            var file = Path.Combine(dir, "42.spill");
+            var bytes = await File.ReadAllBytesAsync(file);
+            await File.WriteAllBytesAsync(file, bytes[..(bytes.Length / 2)]); // one whole record left
+            await Should.ThrowAsync<InvalidOperationException>(() => ReadAllAsync(spill, 42));
+
+            File.Delete(file);
+            await Should.ThrowAsync<InvalidOperationException>(() => ReadAllAsync(spill, 42));
+        }
+        finally
+        {
+            await spill.DisposeAsync();
+            TryDelete(dir);
+        }
+    }
+
+    [Test]
+    public void Directories_are_scoped_by_database_and_slot()
+    {
+        var app = FileTransactionSpill.ScopedDirectory("root", "Host=h;Database=app;Username=a", "wallaby_slot");
+
+        app.ShouldStartWith(Path.Combine("root", "wallaby_slot-"));
+        FileTransactionSpill.ScopedDirectory("root", "Database=app;Host=h;Username=b", "wallaby_slot").ShouldBe(app);
+        FileTransactionSpill.ScopedDirectory("root", "Host=h;Database=other;Username=a", "wallaby_slot").ShouldNotBe(app);
+        FileTransactionSpill.ScopedDirectory("root", "Host=h2;Database=app;Username=a", "wallaby_slot").ShouldNotBe(app);
+        FileTransactionSpill.ScopedDirectory("root", "Host=h;Database=app;Username=a", "other_slot").ShouldNotBe(app);
+    }
 }

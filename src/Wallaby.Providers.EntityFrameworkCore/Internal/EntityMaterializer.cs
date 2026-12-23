@@ -64,7 +64,7 @@ internal sealed class EntityMaterializer : IRowMaterializer
             if (!plan.ColumnsByName.TryGetValue(column.ColumnName, out var columnPlan)) continue;
 
             var value = column.IsUnchangedToast ? ResolveUnchangedToast(change, column.ColumnName) : column.Value;
-            var modelValue = ToModelValue(value, columnPlan.ClrType, columnPlan.Converter);
+            var modelValue = ToModelValue(value, columnPlan);
             slots[columnPlan.Slot] = modelValue;
             present[columnPlan.Slot] = true;
             record[columnPlan.PropertyName] = modelValue;
@@ -155,11 +155,13 @@ internal sealed class EntityMaterializer : IRowMaterializer
             "https://wallabycdc.net/providers/entity-framework-core/#replica-identity-in-migrations");
     }
 
-    private static object? ToModelValue(object? rawValue, Type modelClrType, ValueConverter? converter)
+    private static object? ToModelValue(object? rawValue, ColumnPlan plan)
     {
-        if (converter is null)
+        if (plan.Converter is not { } converter)
         {
-            return ValueCoercion.ToClr(rawValue, modelClrType);
+            return rawValue is string label && plan.EnumLabels?.GetValueOrDefault(label) is { } member
+                ? member
+                : ValueCoercion.ToClr(rawValue, plan.ClrType);
         }
 
         if (rawValue is null)
@@ -183,7 +185,7 @@ internal sealed class EntityMaterializer : IRowMaterializer
             if (column.IsUnchangedToast) continue;
             if (!plan.ColumnsByName.TryGetValue(column.ColumnName, out var columnPlan)) continue;
 
-            var oldValue = ToModelValue(column.Value, columnPlan.ClrType, columnPlan.Converter);
+            var oldValue = ToModelValue(column.Value, columnPlan);
             var hasNew = newRecord.TryGetValue(columnPlan.PropertyName, out var newValue);
             if (!hasNew || !Equals(oldValue, newValue))
             {

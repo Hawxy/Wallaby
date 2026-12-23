@@ -1,3 +1,4 @@
+using NpgsqlTypes;
 using Wallaby.Providers;
 
 namespace Wallaby.Tests.Unit;
@@ -125,5 +126,19 @@ public class ValueCoercionTests
         var value = new int?[] { 1, null };
 
         ValueCoercion.ToClr(value, typeof(int?[])).ShouldBeSameAs(value);
+    }
+
+    private enum OrderState
+    {
+        InProgress,
+        [PgName("all-done")] Completed,
+    }
+
+    [Test]
+    public void Enum_from_postgres_label()
+    {
+        ValueCoercion.ToClr("in_progress", typeof(OrderState)).ShouldBe(OrderState.InProgress);
+        ValueCoercion.ToClr("all-done", typeof(OrderState?)).ShouldBe(OrderState.Completed);
+        ValueCoercion.ToClr("Completed", typeof(OrderState)).ShouldBe(OrderState.Completed);
     }
 }

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Wallaby.Abstractions;
 using Wallaby.Providers.EntityFrameworkCore.Internal;
 using Wallaby.Internal.Pipeline;
@@ -246,5 +247,47 @@ public class MaterializationTests
         ev.Metadata.CommitLsn.ShouldBe(123UL);
         ev.Metadata.IsBackfill.ShouldBeFalse();
         ev.EntityClrType.ShouldBe(typeof(Product));
+    }
+
+    [Test]
+    public void Postgres_enum_labels_follow_the_ef_mapping()
+    {
+        using var ctx = new MoodContext(new DbContextOptionsBuilder<MoodContext>()
+            .UseNpgsql("Host=localhost;Database=model_only",
+                npgsql => npgsql.MapEnum<Mood>("mood", nameTranslator: new PrefixTranslator()))
+            .Options);
+        var materializer = new EntityMaterializer(ctx.Model);
+
+        materializer.TryMaterialize(new RawChange
+        {
+            RelationId = 6, Schema = "public", TableName = "people",
+            Action = ChangeAction.Insert,
+            NewValues = [Col("Id", 1), Col("Now", "m:VeryHappy"), Col("Before", "m:Sad")],
+        }, out var row).ShouldBeTrue();
+
+        var person = (Person)row!.Entity!;
+        person.Now.ShouldBe(Mood.VeryHappy);
+        person.Before.ShouldBe(Mood.Sad);
+    }
+
+    public enum Mood { Sad, VeryHappy }
+
+    public sealed class Person
+    {
+        public int Id { get; set; }
+        public Mood Now { get; set; }
+        public Mood? Before { get; set; }
+    }
+
+    private sealed class PrefixTranslator : INpgsqlNameTranslator
+    {
+        public string TranslateTypeName(string clrName) => clrName;
+        public string TranslateMemberName(string clrName) => $"m:{clrName}";
+    }
+
+    private sealed class MoodContext(DbContextOptions<MoodContext> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+            => modelBuilder.Entity<Person>().ToTable("people");
     }
 }

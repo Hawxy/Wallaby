@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Reflection;
+using Npgsql.NameTranslation;
+using NpgsqlTypes;
 
 namespace Wallaby.Providers;
 
@@ -10,8 +14,8 @@ namespace Wallaby.Providers;
 /// </summary>
 public static class ValueCoercion
 {
-    // Per-enum case-insensitive name map: one lookup per row instead of Enum.Parse's probes.
-    private static readonly ConcurrentDictionary<Type, Dictionary<string, object>> EnumByName = new();
+    // Per-enum case-insensitive label map: one lookup per row instead of Enum.Parse's probes.
+    private static readonly ConcurrentDictionary<Type, Dictionary<string, object>> EnumByLabel = new();
 
     /// <summary>Coerce <paramref name="rawValue"/> to <paramref name="targetType"/> (nullable-aware; null/DBNull → null).</summary>
     public static object? ToClr(object? rawValue, Type targetType)
@@ -32,7 +36,7 @@ public static class ValueCoercion
         {
             if (rawValue is string enumText)
             {
-                var map = EnumByName.GetOrAdd(target, BuildEnumMap);
+                var map = EnumByLabel.GetOrAdd(target, BuildEnumMap);
                 if (map.TryGetValue(enumText, out var cached))
                 {
                     return cached;
@@ -164,6 +168,10 @@ public static class ValueCoercion
         return result;
     }
 
+    // A text value may be the member name (enums stored as strings) or a Postgres enum label, which Npgsql
+    // derives from [PgName] or the snake_case member name. Member names win over labels that collide.
+    [UnconditionalSuppressMessage("Trimming", "IL2070",
+        Justification = "The fields of a preserved enum type are preserved with it; a missing field only skips its [PgName].")]
     private static Dictionary<string, object> BuildEnumMap(Type enumType)
     {
         // Case-insensitive lookup so we match Enum.Parse(ignoreCase: true) semantics.
@@ -171,6 +179,17 @@ public static class ValueCoercion
         foreach (var name in Enum.GetNames(enumType))
         {
             map[name] = Enum.Parse(enumType, name);
+        }
+        foreach (var name in Enum.GetNames(enumType))
+        {
+            if (enumType.GetField(name)?.GetCustomAttribute<PgNameAttribute>()?.PgName is { } label)
+            {
+                map.TryAdd(label, map[name]);
+            }
+        }
+        foreach (var name in Enum.GetNames(enumType))
+        {
+            map.TryAdd(NpgsqlSnakeCaseNameTranslator.ConvertToSnakeCase(name, CultureInfo.InvariantCulture), map[name]);
         }
         return map;
     }
