@@ -89,22 +89,16 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
     }
 
     public async Task<bool> MarkInProgressAsync(FanoutJobRow job, string? startCursorJson, CancellationToken ct)
-    {
-        await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = new NpgsqlCommand(
+        => await PgExec.ExecuteAsync(
+            dataSource,
             """
             UPDATE wallaby.fanout_queue
             SET status = 'InProgress', cursor_json = @c::jsonb, updated_at = now()
             WHERE table_qualified = @t AND lookup_hash = @h AND status = @s AND requested_at = @r
             """,
-            connection);
-        cmd.Parameters.AddWithValue("t", job.TableQualified);
-        cmd.Parameters.AddWithValue("h", job.LookupHash);
-        cmd.Parameters.AddWithValue("s", job.Status.ToString());
-        cmd.Parameters.AddWithValue("r", job.RequestedAt);
-        cmd.Parameters.AddWithValue("c", (object?)startCursorJson ?? DBNull.Value);
-        return await cmd.ExecuteNonQueryAsync(ct) > 0;
-    }
+            ct,
+            ("t", job.TableQualified), ("h", job.LookupHash), ("s", job.Status.ToString()), ("r", job.RequestedAt),
+            ("c", startCursorJson)) > 0;
 
     public Task SaveProgressAsync(string tableQualified, string lookupHash, string? cursorJson, long rowsCopied, CancellationToken ct)
         => PgExec.ExecuteAsync(

@@ -29,28 +29,15 @@ public class SlotLossRecoveryTests(TestModelPostgresFixture pg)
         // Scope disposal tolerates the slot already being gone from the mid-test drop below.
         await using var names = ReplicationScope.Unique(pg.ConnectionString);
 
-        // Node 1: stream one product so a checkpoint exists.
-        var firstCapture = new CaptureSink();
-        int categoryId, firstId;
-        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, firstCapture)))
+        var (firstId, missedId) = await LoseSlotWithAMissedChangeAsync(names);
+
+        // Leadership recreates the slot, detects the checkpoint gap, and re-backfills.
+        var capture = new CaptureSink();
+        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, capture)))
         {
-            await WallabyReadiness.WaitForStreamingAsync(node.Services);
-            categoryId = await Db.AddCategoryAsync();
-            firstId = await Db.AddProductAsync(categoryId, $"before_{names.Suffix}");
-            await firstCapture.WaitForDocumentsAsync([firstId.ToString()]);
-        }
+            await capture.WaitForDocumentsAsync([firstId.ToString(), missedId.ToString()]);
 
-        // Destroy the slot and commit a change while none exists — without repair it would never stream.
-        await DropSlotAsync(names.Slot);
-        var missedId = await Db.AddProductAsync(categoryId, $"missed_{names.Suffix}");
-
-        // Node 2: leadership recreates the slot, detects the checkpoint gap, and re-backfills.
-        var secondCapture = new CaptureSink();
-        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, secondCapture)))
-        {
-            await secondCapture.WaitForDocumentsAsync([firstId.ToString(), missedId.ToString()]);
-
-            var latest = secondCapture.LatestByDocumentId(destination: "products");
+            var latest = capture.LatestByDocumentId(destination: "products");
             latest[missedId.ToString()].Document!["name"].ShouldBe($"missed_{names.Suffix}");
             node.Services.GetRequiredService<IWallabyStatus>().Current.Faulted.ShouldBeFalse();
         }
@@ -61,41 +48,44 @@ public class SlotLossRecoveryTests(TestModelPostgresFixture pg)
     {
         await using var names = ReplicationScope.Unique(pg.ConnectionString);
 
-        var firstCapture = new CaptureSink();
+        var (firstId, missedId) = await LoseSlotWithAMissedChangeAsync(names);
+
+        // What a leader that died right after creating the slot leaves behind: the marked registry row and
+        // a slot whose consistent point was never recorded.
+        await PgExec.ExecuteAsync(
+            pg.DataSource, "UPDATE wallaby.slot_registry SET recreate_pending = true WHERE slot_name = @s", default,
+            ("s", names.Slot));
+        await PgExec.ExecuteAsync(
+            pg.DataSource, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
+
+        var capture = new CaptureSink();
+        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, capture)))
+        {
+            await capture.WaitForDocumentsAsync([firstId.ToString(), missedId.ToString()]);
+        }
+
+        await using var check = await pg.DataSource.OpenConnectionAsync();
+        (await PgExec.ScalarBoolAsync(
+            check, "SELECT recreate_pending FROM wallaby.slot_registry WHERE slot_name = @s", default, ("s", names.Slot)))
+            .ShouldBeFalse();
+    }
+
+    // Streams one product so a checkpoint exists, then destroys the slot and commits a change while none
+    // exists: without repair it would never stream.
+    private async Task<(int FirstId, int MissedId)> LoseSlotWithAMissedChangeAsync(WallabyNames names)
+    {
+        var capture = new CaptureSink();
         int categoryId, firstId;
-        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, firstCapture)))
+        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, capture)))
         {
             await WallabyReadiness.WaitForStreamingAsync(node.Services);
             categoryId = await Db.AddCategoryAsync();
             firstId = await Db.AddProductAsync(categoryId, $"before_{names.Suffix}");
-            await firstCapture.WaitForDocumentsAsync([firstId.ToString()]);
+            await capture.WaitForDocumentsAsync([firstId.ToString()]);
         }
 
         await DropSlotAsync(names.Slot);
-        var missedId = await Db.AddProductAsync(categoryId, $"missed_{names.Suffix}");
-
-        // What a leader that died right after creating the slot leaves behind: the marked registry row and
-        // a slot whose consistent point was never recorded.
-        await using (var conn = new NpgsqlConnection(pg.ConnectionString))
-        {
-            await conn.OpenAsync();
-            await PgExec.ExecuteAsync(
-                conn, "UPDATE wallaby.slot_registry SET recreate_pending = true WHERE slot_name = @s", default, ("s", names.Slot));
-            await PgExec.ExecuteAsync(
-                conn, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
-        }
-
-        var secondCapture = new CaptureSink();
-        await using (var node = await WallabyTestNode.StartAsync(BuildServices(names, secondCapture)))
-        {
-            await secondCapture.WaitForDocumentsAsync([firstId.ToString(), missedId.ToString()]);
-        }
-
-        await using var check = new NpgsqlConnection(pg.ConnectionString);
-        await check.OpenAsync();
-        (await PgExec.ScalarBoolAsync(
-            check, "SELECT recreate_pending FROM wallaby.slot_registry WHERE slot_name = @s", default, ("s", names.Slot)))
-            .ShouldBeFalse();
+        return (firstId, await Db.AddProductAsync(categoryId, $"missed_{names.Suffix}"));
     }
 
     private ServiceCollection BuildServices(WallabyNames names, CaptureSink capture)

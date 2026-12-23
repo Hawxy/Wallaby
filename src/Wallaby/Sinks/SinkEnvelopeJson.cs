@@ -98,19 +98,7 @@ public static class SinkEnvelopeJson
     /// </summary>
     public static void WriteDocument(Utf8JsonWriter writer, IReadOnlyDictionary<string, object?> document,
         string documentId, JsonSerializerOptions? serializerOptions, string? skipField)
-    {
-        writer.WriteStartObject();
-        foreach (var field in document)
-        {
-            if (field.Key == skipField)
-            {
-                continue;
-            }
-            writer.WritePropertyName(field.Key);
-            WriteValue(writer, field.Value, field.Key, documentId, serializerOptions);
-        }
-        writer.WriteEndObject();
-    }
+        => WriteEntries(writer, document, documentId, serializerOptions, skipField);
 
     private static void WriteValue(Utf8JsonWriter writer, object? value, string key, string documentId,
         JsonSerializerOptions? serializerOptions)
@@ -216,14 +204,18 @@ public static class SinkEnvelopeJson
         writer.WriteEndObject();
     }
 
-    private static void WriteEntries(Utf8JsonWriter writer, IDictionary<string, object?> entries, string documentId,
-        JsonSerializerOptions? serializerOptions)
+    private static void WriteEntries(Utf8JsonWriter writer, IEnumerable<KeyValuePair<string, object?>> entries,
+        string documentId, JsonSerializerOptions? serializerOptions, string? skipField = null)
     {
         writer.WriteStartObject();
-        foreach (var (name, entryValue) in entries)
+        foreach (var (name, value) in entries)
         {
+            if (name == skipField)
+            {
+                continue;
+            }
             writer.WritePropertyName(name);
-            WriteValue(writer, entryValue, name, documentId, serializerOptions);
+            WriteValue(writer, value, name, documentId, serializerOptions);
         }
         writer.WriteEndObject();
     }

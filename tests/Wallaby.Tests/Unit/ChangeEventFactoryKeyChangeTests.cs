@@ -47,7 +47,7 @@ public class ChangeEventFactoryKeyChangeTests
     private static async Task<List<ChangeEvent>> EventsAsync(IReadOnlyList<RawColumn> current, IReadOnlyList<RawColumn>? old)
     {
         var events = new List<ChangeEvent>();
-        await new ChangeEventFactory(new Materializer(), new RowGone(), model: Model).AppendAsync(
+        await new ChangeEventFactory(new Materializer(), Model, new RowGone()).AppendAsync(
             new RawChange
             {
                 RelationId = 1, Schema = "public", TableName = "rows", Action = ChangeAction.Update,

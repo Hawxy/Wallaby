@@ -25,6 +25,9 @@ internal sealed record SinkPurgeTarget(string SinkName, string? Destination, boo
     }
 }
 
+/// <summary>What one mapping contributes to the backfill of its table.</summary>
+internal sealed record BackfillMapping(SinkPurgeTarget Target, string? Version, bool PurgeOnVersionChange);
+
 /// <summary>
 /// A mapped table as the backfill scheduler sees it: the composite of its mappings' declared backfill
 /// versions, whether any mapping opted into purging on a version change, and the purge targets its
@@ -41,4 +44,15 @@ internal sealed record BackfillTable(
 
     /// <summary>The declared version of each target; null compares <see cref="TransformVersion"/> instead.</summary>
     public IReadOnlyDictionary<string, string?>? TargetVersions { get; init; }
+
+    /// <summary>Combine every mapping on <paramref name="table"/>; mappings sharing a target purge it once.</summary>
+    public static BackfillTable FromMappings(CapturedTable table, IReadOnlyList<BackfillMapping> mappings)
+        => new(
+            table,
+            TransformVersion: BackfillVersioning.Compose(mappings.Select(m => m.Version)),
+            PurgeOnVersionChange: mappings.Any(m => m.PurgeOnVersionChange),
+            PurgeTargets: [.. mappings.Select(m => m.Target).Distinct()])
+        {
+            TargetVersions = BackfillVersioning.ByTarget(mappings),
+        };
 }

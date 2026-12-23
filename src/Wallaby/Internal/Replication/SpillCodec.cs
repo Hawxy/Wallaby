@@ -251,7 +251,10 @@ internal static partial class SpillCodec
             try
             {
                 var json = JsonSerializer.Serialize(value, type);
-                if (JsonSerializer.Deserialize(json, type) is { } copy && IsSame(value, copy, json))
+                // A class that is neither equatable nor a collection compares by its JSON.
+                if (JsonSerializer.Deserialize(json, type) is { } copy &&
+                    (IsSame(value, copy) ||
+                     (value is not (ValueType or IEnumerable) && json == JsonSerializer.Serialize(copy, type))))
                 {
                     return ("j:" + type.AssemblyQualifiedName, json);
                 }
@@ -270,35 +273,18 @@ internal static partial class SpillCodec
             "(trimmed/NativeAOT host), and the type has no explicit spill encoding.");
     }
 
-    // Structs and types with their own equality decide for themselves; collections compare by element, and a
-    // class with neither by its JSON.
-    [UnconditionalSuppressMessage("Trimming", "IL2026",
-        Justification = "Reflection-based serialization only runs when IsReflectionEnabledByDefault is true; trimmed hosts throw instead.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050",
-        Justification = "Reflection-based serialization only runs when IsReflectionEnabledByDefault is true; AOT hosts throw instead.")]
-    private static bool IsSame(object value, object copy, string? json)
-    {
-        if (value.Equals(copy))
-        {
-            return true;
-        }
-        if (value is ValueType)
-        {
-            return false;
-        }
-        if (value is IEnumerable values && copy is IEnumerable copies)
-        {
-            return values.Cast<object?>().SequenceEqual(copies.Cast<object?>(), ElementComparer.Instance);
-        }
-        return json is not null && json == JsonSerializer.Serialize(copy, copy.GetType());
-    }
+    // Structs and types with their own equality decide for themselves; collections compare by element.
+    private static bool IsSame(object value, object copy)
+        => value.Equals(copy) ||
+           (value is not ValueType && value is IEnumerable values && copy is IEnumerable copies &&
+            values.Cast<object?>().SequenceEqual(copies.Cast<object?>(), ElementComparer.Instance));
 
     private sealed class ElementComparer : IEqualityComparer<object?>
     {
         public static readonly ElementComparer Instance = new();
 
         public new bool Equals(object? x, object? y)
-            => ReferenceEquals(x, y) || (x is not null && y is not null && IsSame(x, y, json: null));
+            => ReferenceEquals(x, y) || (x is not null && y is not null && IsSame(x, y));
 
         public int GetHashCode(object? value) => 0;
     }

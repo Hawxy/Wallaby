@@ -16,12 +16,12 @@ internal static class BackfillVersioning
     /// readable summary: it stays the same when a mapping moves to a version another one already has, so
     /// changes are detected by <see cref="ByTarget"/>.
     /// </summary>
-    public static string? Compose(IEnumerable<string> versions)
+    public static string? Compose(IEnumerable<string?> versions)
         => Join(versions.Distinct(StringComparer.Ordinal));
 
-    private static string? Join(IEnumerable<string> versions)
+    private static string? Join(IEnumerable<string?> versions)
     {
-        var ordered = versions.Order(StringComparer.Ordinal).ToList();
+        var ordered = versions.OfType<string>().Order(StringComparer.Ordinal).ToList();
         return ordered.Count == 0 ? null : string.Join('+', ordered);
     }
 
@@ -29,11 +29,10 @@ internal static class BackfillVersioning
     /// The declared version (null for none) of each destination, by <see cref="SinkPurgeTarget.Key"/>. Mappings
     /// sharing a destination contribute one version each, duplicates included.
     /// </summary>
-    public static IReadOnlyDictionary<string, string?> ByTarget(
-        IEnumerable<(SinkPurgeTarget Target, string? Version)> mappings)
+    public static IReadOnlyDictionary<string, string?> ByTarget(IEnumerable<BackfillMapping> mappings)
         => mappings
             .GroupBy(m => m.Target.Key, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => Join(g.Select(m => m.Version).OfType<string>()), StringComparer.Ordinal);
+            .ToDictionary(g => g.Key, g => Join(g.Select(m => m.Version)), StringComparer.Ordinal);
 
     public static string Serialize(IReadOnlyDictionary<string, string?> versions)
         => JsonSerializer.Serialize(versions, BackfillVersioningJsonContext.Default.IReadOnlyDictionaryStringString);

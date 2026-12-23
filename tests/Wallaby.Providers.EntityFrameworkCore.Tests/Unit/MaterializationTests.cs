@@ -235,7 +235,7 @@ public class MaterializationTests
     [Test]
     public async Task ChangeEventFactory_builds_envelope_with_metadata()
     {
-        var factory = new ChangeEventFactory(CreateMaterializer());
+        var factory = new ChangeEventFactory(CreateMaterializer(), new WallabyModel([]));
 
         var change = ProductInsert() with { CommitLsn = 123, CommitIdx = 2 };
         var ev = await factory.CreateAsync(change, CancellationToken.None);

@@ -134,7 +134,7 @@ public static class WallabyProjection
                 .Where(m => m.EntityClrType == typeof(TEntity))
                 .Select(m => WallabyComponents.CreateMapping(sink.Name, m, providers, services))),
         ]);
-        var events = new ChangeEventFactory(providers.MergedPlan.Materializer);
+        var events = new ChangeEventFactory(providers.MergedPlan.Materializer, providers.MergedPlan.Model);
         var pager = new KeysetPager(table);
         var chunkSize = services.GetRequiredService<WallabyOptions>().ChunkSize;
 

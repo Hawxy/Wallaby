@@ -382,25 +382,23 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
         records[0].Metadata.BackfillRunId.ShouldNotBe(records[1].Metadata.BackfillRunId);
     }
 
+    private async Task<(PostgresFanoutQueueStore Store, ScopedFanoutSpec Spec)> EmptyQueueAsync()
+    {
+        await WallabyStateSchema.EnsureAsync(pg.DataSource);
+        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
+
+        var table = new CapturedTable
+        {
+            EntityClrType = typeof(Product), Schema = "public", TableName = "products", Columns = [], PrimaryKey = [],
+        };
+        return (new PostgresFanoutQueueStore(pg.DataSource),
+            new ScopedFanoutSpec(table, ["category_id"], [new object?[] { 4242 }]));
+    }
+
     [Test]
     public async Task Fanout_queue_store_tracks_resume_cursor_and_coalesces()
     {
-        await using (var conn = await pg.DataSource.OpenConnectionAsync())
-        {
-            await new StateSchemaBootstrapper().EnsureAsync(conn, CancellationToken.None);
-        }
-        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
-
-        var store = new PostgresFanoutQueueStore(pg.DataSource);
-        var table = new CapturedTable
-        {
-            EntityClrType = typeof(Product),
-            Schema = "public",
-            TableName = "products",
-            Columns = [],
-            PrimaryKey = [],
-        };
-        var spec = new ScopedFanoutSpec(table, ["category_id"], [new object?[] { 4242 }]);
+        var (store, spec) = await EmptyQueueAsync();
 
         // An enqueue under an active span persists that span's traceparent with the job.
         string? triggerId;
@@ -444,22 +442,7 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
     [Test]
     public async Task A_failing_job_backs_off_and_a_fresh_trigger_resets_its_retry_state()
     {
-        await using (var conn = await pg.DataSource.OpenConnectionAsync())
-        {
-            await new StateSchemaBootstrapper().EnsureAsync(conn, CancellationToken.None);
-        }
-        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
-
-        var store = new PostgresFanoutQueueStore(pg.DataSource);
-        var table = new CapturedTable
-        {
-            EntityClrType = typeof(Product),
-            Schema = "public",
-            TableName = "products",
-            Columns = [],
-            PrimaryKey = [],
-        };
-        var spec = new ScopedFanoutSpec(table, ["category_id"], [new object?[] { 4242 }]);
+        var (store, spec) = await EmptyQueueAsync();
 
         await store.EnqueueAsync(spec, CancellationToken.None);
         var job = (await store.GetNextDueAsync(CancellationToken.None))!;
@@ -506,22 +489,7 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
     [Test]
     public async Task Completing_a_re_armed_job_leaves_the_requested_row()
     {
-        await using (var conn = await pg.DataSource.OpenConnectionAsync())
-        {
-            await new StateSchemaBootstrapper().EnsureAsync(conn, CancellationToken.None);
-        }
-        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
-
-        var store = new PostgresFanoutQueueStore(pg.DataSource);
-        var table = new CapturedTable
-        {
-            EntityClrType = typeof(Product),
-            Schema = "public",
-            TableName = "products",
-            Columns = [],
-            PrimaryKey = [],
-        };
-        var spec = new ScopedFanoutSpec(table, ["category_id"], [new object?[] { 4242 }]);
+        var (store, spec) = await EmptyQueueAsync();
 
         await store.EnqueueAsync(spec, CancellationToken.None);
         var job = (await store.GetNextDueAsync(CancellationToken.None))!;
@@ -541,18 +509,7 @@ public class FanoutScalabilityTests(TestModelPostgresFixture pg)
     [Test]
     public async Task A_stale_read_cannot_claim_a_re_armed_job()
     {
-        await using (var conn = await pg.DataSource.OpenConnectionAsync())
-        {
-            await new StateSchemaBootstrapper().EnsureAsync(conn, CancellationToken.None);
-        }
-        await PgExec.ExecuteAsync(pg.DataSource, "DELETE FROM wallaby.fanout_queue", CancellationToken.None);
-
-        var store = new PostgresFanoutQueueStore(pg.DataSource);
-        var table = new CapturedTable
-        {
-            EntityClrType = typeof(Product), Schema = "public", TableName = "products", Columns = [], PrimaryKey = [],
-        };
-        var spec = new ScopedFanoutSpec(table, ["category_id"], [new object?[] { 4242 }]);
+        var (store, spec) = await EmptyQueueAsync();
 
         // An orphaned in-progress job is read for resuming, then a trigger re-arms it.
         await store.EnqueueAsync(spec, CancellationToken.None);

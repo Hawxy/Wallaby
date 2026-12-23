@@ -117,7 +117,7 @@ internal sealed class LeaderSession(
             replicationConnectionString, options.SlotName, options.PublicationName, spill,
             options.Advanced.MaxBufferedChangesPerTransaction, components.Model, instrumentation);
         var changeEventFactory = new ChangeEventFactory(
-            components.Materializer, components.Reselector, _logger, instrumentation, components.Model);
+            components.Materializer, components.Model, components.Reselector, _logger, instrumentation);
         var pipeline = new WallabyPipeline(
             stream, changeEventFactory, components.Router, components.Dispatcher, components.Checkpoints,
             options.SlotName, _logger, options.MaxBatchSize, options.Advanced.KeepaliveInterval, components.Coordinator,

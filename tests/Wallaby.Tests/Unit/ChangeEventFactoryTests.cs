@@ -17,7 +17,7 @@ public class ChangeEventFactoryTests
     [Test]
     public async Task Materialization_failure_is_annotated_with_table_and_commit_position()
     {
-        var factory = new ChangeEventFactory(new ThrowingMaterializer());
+        var factory = new ChangeEventFactory(new ThrowingMaterializer(), new WallabyModel([]));
         var change = new RawChange
         {
             RelationId = 1,

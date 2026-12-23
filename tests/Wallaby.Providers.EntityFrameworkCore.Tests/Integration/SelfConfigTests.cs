@@ -420,18 +420,14 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         await using var names = ReplicationScope.Unique(pg.ConnectionString);
         var other = names.Named("other_db");
         await PgExec.ExecuteAsync(pg.DataSource, $"CREATE DATABASE {PgExec.QuoteIdentifier(other)}", default);
-        var otherConnectionString = new NpgsqlConnectionStringBuilder(pg.ConnectionString)
+        await using var otherDb = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(pg.ConnectionString)
         {
             Database = other, Pooling = false,
-        }.ConnectionString;
+        });
         try
         {
-            await using (var conn = new NpgsqlConnection(otherConnectionString))
-            {
-                await conn.OpenAsync();
-                await PgExec.ExecuteAsync(
-                    conn, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
-            }
+            await PgExec.ExecuteAsync(
+                otherDb, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
 
             var ex = await Should.ThrowAsync<WallabyConfigurationException>(
                 () => CreateConfigurator(names.Slot, names.Publication)
@@ -449,11 +445,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         {
             await PgExec.ExecuteAsync(
                 pg.DataSource, "DELETE FROM wallaby.slot_registry WHERE slot_name = @s", default, ("s", names.Slot));
-            await using (var conn = new NpgsqlConnection(otherConnectionString))
-            {
-                await conn.OpenAsync();
-                await PgExec.ExecuteAsync(conn, "SELECT pg_drop_replication_slot(@s)", default, ("s", names.Slot));
-            }
+            await PgExec.ExecuteAsync(otherDb, "SELECT pg_drop_replication_slot(@s)", default, ("s", names.Slot));
             await PgExec.ExecuteAsync(pg.DataSource, $"DROP DATABASE {PgExec.QuoteIdentifier(other)}", default);
         }
     }

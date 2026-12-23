@@ -22,10 +22,10 @@ namespace Wallaby.Internal.Pipeline;
 /// </summary>
 internal sealed class ChangeEventFactory(
     IRowMaterializer materializer,
+    WallabyModel model,
     IRowReselector? reselector = null,
     ILogger? logger = null,
-    WallabyInstrumentation? instrumentation = null,
-    WallabyModel? model = null)
+    WallabyInstrumentation? instrumentation = null)
 {
     // A table healing steadily would otherwise warn per change; the first heal per table logs
     // immediately, later ones roll up into at most one line per table per interval. Only the pipeline
@@ -44,7 +44,7 @@ internal sealed class ChangeEventFactory(
 
     /// <summary>
     /// Add the events of a live change. An update that changed the primary key is two: the delete of the old
-    /// key, then the update under the new one. Requires the model, which names the key columns.
+    /// key, then the update under the new one.
     /// </summary>
     public async ValueTask AppendAsync(RawChange change, List<ChangeEvent> events, CancellationToken ct)
     {
@@ -71,7 +71,7 @@ internal sealed class ChangeEventFactory(
     {
         keyChanged = false;
         if (change is not { Action: ChangeAction.Update, OldValues: { Count: > 0 } oldValues }
-            || model?.FindByRelation(change.Schema, change.TableName) is not { } table)
+            || model.FindByRelation(change.Schema, change.TableName) is not { } table)
         {
             return null;
         }
