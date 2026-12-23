@@ -234,9 +234,9 @@ internal sealed class FanoutQueueWorker(
     {
         public static TableLookup For(CapturedTable table) => new(
             table,
-            table.Columns.ToDictionary(c => c.ColumnName, c => c.ClrType, StringComparer.Ordinal),
+            table.Columns.ToDictionary(c => c.ColumnName, c => c.ProviderClrType, StringComparer.Ordinal),
             [.. table.PrimaryKey.Select(c => c.ColumnName)],
-            [.. table.PrimaryKey.Select(c => c.ClrType)]);
+            [.. table.PrimaryKey.Select(c => c.ProviderClrType)]);
     }
 }
 

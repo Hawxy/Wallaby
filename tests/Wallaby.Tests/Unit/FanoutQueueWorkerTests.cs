@@ -352,4 +352,31 @@ public class FanoutQueueWorkerTests
         queue.Completed.ShouldBe(1); // only the second, current read was acted on
         queue.Failed.ShouldBeEmpty();
     }
+
+    private readonly record struct WidgetId(Guid Value);
+
+    [Test]
+    public async Task A_lookup_on_a_converted_column_reads_its_stored_type()
+    {
+        var id = new CapturedColumn
+        {
+            PropertyName = "Id", ColumnName = "id", ClrType = typeof(WidgetId), ProviderClrType = typeof(Guid),
+        };
+        var table = new CapturedTable
+        {
+            EntityClrType = typeof(object), Schema = "public", TableName = "widgets", Columns = [id], PrimaryKey = [id],
+        };
+        var queue = new FakeQueue(new FanoutJobRow(
+            "public.widgets", "hash1", FanoutJobStatus.Requested, ["id"], $"[[\"{Guid.NewGuid()}\"]]", null, 0));
+
+        await using var dataSource = NpgsqlDataSource.Create(UnreachableConnectionString);
+        var coordinator = new WatermarkBackfillCoordinator(dataSource, new FakeBackfillStore(), NullLogger.Instance);
+        var worker = new FanoutQueueWorker(
+            queue, coordinator, new WallabyModel([table]), NullLogger.Instance, TimeSpan.FromSeconds(1));
+
+        await worker.DrainOnceAsync(CancellationToken.None);
+
+        queue.Completed.ShouldBe(0);     // not dropped as unreadable...
+        queue.Failed.Count.ShouldBe(1);  // ...it got as far as the unreachable database
+    }
 }

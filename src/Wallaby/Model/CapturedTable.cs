@@ -12,6 +12,12 @@ public sealed class CapturedColumn
     /// <summary>The CLR type of the property.</summary>
     public required Type ClrType { get; init; }
 
+    /// <summary>
+    /// The CLR type of the column's stored values, before any conversion the model applies to them (an EF Core
+    /// value converter's provider type). Defaults to <see cref="ClrType"/>.
+    /// </summary>
+    public Type ProviderClrType { get => field ?? ClrType; init; }
+
     /// <summary>How to read this column's wire value; see <see cref="ColumnReadMode"/>.</summary>
     public ColumnReadMode ReadMode { get; init; }
 }

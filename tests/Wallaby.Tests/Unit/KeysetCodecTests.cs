@@ -216,4 +216,30 @@ public class KeysetCodecTests
         tuples[1][0].ShouldBe(2);
         tuples[1][1].ShouldBeNull();
     }
+
+    [Test]
+    public void DateTimes_keep_their_kind()
+    {
+        var pk = new[] { "a", "b" };
+        var utc = new DateTime(2026, 7, 5, 1, 2, 3, DateTimeKind.Utc);
+        var bare = new DateTime(2026, 7, 5, 1, 2, 3, DateTimeKind.Unspecified);
+
+        KeysetCodec.TryDeserializeCursor(
+            KeysetCodec.SerializeCursor([utc, bare], pk), pk, [typeof(DateTime), typeof(DateTime?)], out var cursor)
+            .ShouldBeTrue();
+
+        // Npgsql picks timestamptz or timestamp from the kind.
+        cursor![0].ShouldBeOfType<DateTime>().Kind.ShouldBe(DateTimeKind.Utc);
+        cursor[1].ShouldBeOfType<DateTime>().Kind.ShouldBe(DateTimeKind.Unspecified);
+        cursor.ShouldBe([utc, bare]);
+    }
+
+    [Test]
+    public void Enum_labels_stay_labels()
+    {
+        var tuples = KeysetCodec.DeserializeTuples("""[["in_progress"],[2]]""", [typeof(DayOfWeek)]);
+
+        tuples[0][0].ShouldBe("in_progress");
+        tuples[1][0].ShouldBe(2L);
+    }
 }

@@ -272,6 +272,7 @@ internal static class EfCoreCaptureModelBuilder
                 PropertyName = leaf.Path,
                 ColumnName = columnName,
                 ClrType = leaf.Property.ClrType,
+                ProviderClrType = leaf.Property.FindTypeMapping()?.Converter?.ProviderClrType ?? leaf.Property.ClrType,
             };
             columns.Add(column);
             columnsByProperty[leaf.Path] = column;

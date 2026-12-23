@@ -1,5 +1,6 @@
 using System.Text;
 using Npgsql;
+using NpgsqlTypes;
 using Wallaby.Abstractions;
 using Wallaby.Model;
 
@@ -251,17 +252,47 @@ internal sealed class KeysetPager
         {
             for (var i = 0; i < filter.Parameters.Count; i++)
             {
-                cmd.Parameters.AddWithValue($"f{i}", filter.Parameters[i] ?? DBNull.Value);
+                Bind(cmd, $"f{i}", filter.Parameters[i]);
             }
         }
         if (cursor is not null)
         {
             for (var i = 0; i < cursor.Length; i++)
             {
-                cmd.Parameters.AddWithValue($"p{i}", cursor[i] ?? DBNull.Value);
+                Bind(cmd, $"p{i}", cursor[i]);
             }
         }
         cmd.Parameters.AddWithValue("limit", limit);
+    }
+
+    // Strings are sent untyped, so Postgres reads them as the compared column's type. Typed as text, an enum
+    // column has no comparison operator, and citext or char(n) columns compare by rules other than the
+    // ORDER BY's, which skips rows.
+    private static void Bind(NpgsqlCommand cmd, string name, object? value)
+    {
+        switch (value)
+        {
+            case string text:
+                cmd.Parameters.AddWithValue(name, NpgsqlDbType.Unknown, text);
+                break;
+            case string[] texts:
+                cmd.Parameters.AddWithValue(name, NpgsqlDbType.Unknown, ArrayLiteral(texts));
+                break;
+            default:
+                cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+                break;
+        }
+    }
+
+    private static string ArrayLiteral(string[] values)
+    {
+        var literal = new StringBuilder("{");
+        foreach (var value in values)
+        {
+            if (literal.Length > 1) literal.Append(',');
+            literal.Append('"').Append(value.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+        }
+        return literal.Append('}').ToString();
     }
 
     private string BuildKeysetPredicate()

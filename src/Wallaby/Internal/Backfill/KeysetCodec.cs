@@ -246,6 +246,11 @@ internal static class KeysetCodec
         {
             JsonValueKind.Null => null,
             JsonValueKind.True or JsonValueKind.False => element.GetBoolean(),
+            // Postgres enum values travel as their labels, which is also how they are compared.
+            JsonValueKind.String when underlying.IsEnum => element.GetString(),
+            // The writer marks UTC values with a 'Z' and leaves timestamps without a time zone bare.
+            JsonValueKind.String when underlying == typeof(DateTime) =>
+                DateTime.Parse(element.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
             JsonValueKind.String => ValueCoercion.ToClr(element.GetString(), target),
             JsonValueKind.Number when underlying == typeof(long) => element.GetInt64(),
             JsonValueKind.Number when underlying == typeof(int) || underlying == typeof(short) => element.GetInt32(),
