@@ -120,9 +120,9 @@ internal sealed class LeaderSession(
             components.Materializer, components.Model, components.Reselector, _logger, instrumentation);
         var pipeline = new WallabyPipeline(
             stream, changeEventFactory, components.Router, components.Dispatcher, components.Checkpoints,
-            options.SlotName, _logger, options.MaxBatchSize, options.Advanced.KeepaliveInterval, components.Coordinator,
-            components.DependentResolver, components.FanoutQueue, instrumentation, status,
-            options.Advanced.MaxTransactionsPerBatch, components.BackfillStore);
+            options.SlotName, _logger, options.MaxBatchSize, options.Advanced.KeepaliveInterval,
+            options.Advanced.MaxTransactionsPerBatch, components.Coordinator, components.BackfillStore,
+            components.DependentResolver, instrumentation, status);
 
         var scheduler = new BackfillScheduler(
             components.BackfillTables, components.BackfillStore, components.Coordinator,

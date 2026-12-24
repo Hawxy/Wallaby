@@ -92,10 +92,11 @@ internal sealed class WallabyComponents : IAsyncDisposable
 
         var backfillStore = new PostgresBackfillStore(dataSource.Source);
         var checkpointsDirect = new PostgresCheckpointStore(dataSource.Source);
-        var dependentResolver = model.HasFanout
+        var fanoutQueue = model.HasFanout ? new PostgresFanoutQueueStore(dataSource.Source) : null;
+        var dependentResolver = fanoutQueue is not null
             ? new DependentChangeResolver(
-                dataSource.Source, model, instrumentation, options.Advanced.MaxFanoutKeysPerTransaction,
-                logger: logger)
+                dataSource.Source, model, fanoutQueue.EnqueueAsync, instrumentation,
+                options.Advanced.MaxFanoutKeysPerTransaction, logger: logger)
             : null;
 
         return new WallabyComponents
@@ -131,7 +132,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
             CheckpointsDirect = checkpointsDirect,
             BackfillStore = backfillStore,
             DependentResolver = dependentResolver,
-            FanoutQueue = dependentResolver is not null ? new PostgresFanoutQueueStore(dataSource.Source) : null,
+            FanoutQueue = fanoutQueue,
             Reselector = options.ReselectUnavailableValues ? new RowReselector(dataSource.Source, model) : null,
             BackfillTables = backfillTables,
         };

@@ -29,9 +29,11 @@ internal sealed record FanoutResult(
 /// A set wider than <paramref name="chunkSize"/> is offloaded in chunk jobs <em>as it accumulates</em>,
 /// so memory stays flat regardless of how many keys the transaction touches; past
 /// <paramref name="maxKeysPerTransaction"/> the binding degrades to a whole-table re-snapshot.
+/// Jobs are queued through <paramref name="enqueueTail"/>.
 /// </summary>
 internal sealed class DependentChangeResolver(
-    NpgsqlDataSource dataSource, WallabyModel model, WallabyInstrumentation? instrumentation = null,
+    NpgsqlDataSource dataSource, WallabyModel model, Func<ScopedFanoutSpec, CancellationToken, Task> enqueueTail,
+    WallabyInstrumentation? instrumentation = null,
     int maxKeysPerTransaction = 1_000_000, int chunkSize = 10_000, ILogger? logger = null)
 {
     private readonly WallabyInstrumentation _instr = instrumentation ?? WallabyInstrumentation.NoOp;
@@ -50,8 +52,7 @@ internal sealed class DependentChangeResolver(
            || model.FindPathsFromStart(schema, tableName).Count > 0;
 
     public async Task<IReadOnlyList<FanoutResult>> ResolveFirstPagesAsync(
-        IAsyncEnumerable<RawChange> changes, int pageSize,
-        Func<ScopedFanoutSpec, CancellationToken, Task>? enqueueTail, CancellationToken ct)
+        IAsyncEnumerable<RawChange> changes, int pageSize, CancellationToken ct)
     {
         if (!model.HasFanout)
         {

@@ -261,7 +261,8 @@ public class BackfillSchedulerTests
             tables ?? [Mapped("products"), Mapped("orders")],
             store, coordinator,
             new SinkPurgeRunner(sinks ?? new Dictionary<string, ISink>(), WallabyInstrumentation.NoOp, NullLogger.Instance),
-            options ?? new BackfillSchedulerOptions(), NullLogger.Instance, estimator: estimator);
+            options ?? new BackfillSchedulerOptions(), NullLogger.Instance, new WallabyStatus(),
+            estimator ?? new StubEstimator(_ => null));
     }
 
     /// <summary>A sink that records each purge into the store's event log, so ordering against requests is observable.</summary>
@@ -727,7 +728,8 @@ public class BackfillSchedulerTests
             [new BackfillTable(table, "v1", PurgeOnVersionChange: false, PurgeTargets: [])],
             store, coordinator,
             new SinkPurgeRunner(new Dictionary<string, ISink>(), WallabyInstrumentation.NoOp, NullLogger.Instance),
-            new BackfillSchedulerOptions(), logger ?? NullLogger.Instance);
+            new BackfillSchedulerOptions(), logger ?? NullLogger.Instance, new WallabyStatus(),
+            new StubEstimator(_ => null));
 
         await scheduler.RunAsync(TimeSpan.FromSeconds(30), stop.Token);
         return store.Events;

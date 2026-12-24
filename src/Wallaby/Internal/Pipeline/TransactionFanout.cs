@@ -13,7 +13,7 @@ namespace Wallaby.Internal.Pipeline;
 /// </summary>
 internal sealed class TransactionFanout(
     NpgsqlDataSource dataSource, WallabyInstrumentation instrumentation, int maxKeysPerTransaction, int chunkSize,
-    Func<ScopedFanoutSpec, CancellationToken, Task>? enqueueTail) : IAsyncDisposable
+    Func<ScopedFanoutSpec, CancellationToken, Task> enqueueTail) : IAsyncDisposable
 {
     // Every accumulator (bindings and paths) in first-use order.
     private readonly List<BindingAccumulator> _accumulators = [];
@@ -210,7 +210,7 @@ internal sealed class TransactionFanout(
             }
 
             acc.Tuples.Add(values);
-            if (acc.Tuples.Count >= chunkSize && enqueueTail is not null)
+            if (acc.Tuples.Count >= chunkSize)
             {
                 // Offload the full chunk now, so the key set never accumulates past chunkSize.
                 // Chunks are cut at fixed counts in the stream's deterministic order, so a
@@ -242,10 +242,6 @@ internal sealed class TransactionFanout(
 
     private async Task EnqueueAsync(BindingAccumulator acc, CancellationToken ct)
     {
-        if (enqueueTail is null)
-        {
-            return;
-        }
         // Copied, since the accumulator reuses its list for the next chunk.
         await enqueueTail(new ScopedFanoutSpec(acc.PrimaryTable, acc.PrimaryColumns, [.. acc.Tuples]), ct);
         _chunksEnqueued++;

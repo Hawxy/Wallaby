@@ -21,11 +21,10 @@ namespace Wallaby.Internal.Pipeline;
 /// at most <c>maxBatchSize</c> records so no sink/transform sees an unbounded batch.
 /// </para>
 /// <para>
-/// When a <see cref="WatermarkBackfillCoordinator"/> is supplied, the pipeline also recognizes the
-/// <c>wallaby.watermark.*</c> generic WAL messages that bracket backfill chunks: it records concurrent
-/// live-change keys between the watermarks and, at the high watermark, emits the chunk's surviving
-/// snapshot rows through the same routing/sink path (guaranteeing correct ordering relative to live
-/// changes).
+/// The pipeline also recognizes the <c>wallaby.watermark.*</c> generic WAL messages that bracket backfill
+/// chunks: it records concurrent live-change keys between the watermarks and, at the high watermark, emits
+/// the chunk's surviving snapshot rows through the same routing/sink path (guaranteeing correct ordering
+/// relative to live changes).
 /// </para>
 /// </summary>
 internal sealed class WallabyPipeline(
@@ -38,16 +37,13 @@ internal sealed class WallabyPipeline(
     ILogger logger,
     int maxBatchSize,
     TimeSpan keepaliveInterval,
-    WatermarkBackfillCoordinator? backfill = null,
-    DependentChangeResolver? dependentResolver = null,
-    IFanoutQueueStore? fanoutQueue = null,
-    WallabyInstrumentation? instrumentation = null,
-    WallabyStatus? status = null,
-    int maxTransactionsPerBatch = 1,
-    IBackfillStateStore? backfillStore = null)
+    int maxTransactionsPerBatch,
+    WatermarkBackfillCoordinator backfill,
+    IBackfillStateStore backfillStore,
+    DependentChangeResolver? dependentResolver,
+    WallabyInstrumentation instrumentation,
+    WallabyStatus status)
 {
-    private readonly WallabyInstrumentation _instr = instrumentation ?? WallabyInstrumentation.NoOp;
-
     // Written by the pipeline loop, read cross-thread (heartbeat emitter, test harness).
     private ulong _lastAcknowledgedLsn;
 
@@ -129,7 +125,7 @@ internal sealed class WallabyPipeline(
             ? Math.Max(0, (DateTimeOffset.UtcNow - commitTs).TotalSeconds)
             : -1;
 
-        using var activity = _instr.StartTransaction(slotName, transaction, flushReason, lagSeconds);
+        using var activity = instrumentation.StartTransaction(slotName, transaction, flushReason, lagSeconds);
 
         // Warn before dispatch so the divergence is on record even if a sink faults below.
         if (transaction.TruncatedTables.Count > 0)
@@ -137,7 +133,7 @@ internal sealed class WallabyPipeline(
             logger.TruncateNotPropagated(string.Join(", ", transaction.TruncatedTables), slotName);
         }
 
-        _instr.RecordIngestionLag(slotName, lagSeconds);
+        instrumentation.RecordIngestionLag(slotName, lagSeconds);
 
         int processed;
         try
@@ -154,12 +150,12 @@ internal sealed class WallabyPipeline(
                 activity?.SetTag(WallabyInstrumentation.TxnSizeTag, processed);
             }
 
-            using (_instr.StartAck(slotName, transaction.EndLsn))
+            using (instrumentation.StartAck(slotName, transaction.EndLsn))
             {
                 await stream.AcknowledgeAsync(transaction.EndLsn, ct);
                 Volatile.Write(ref _lastAcknowledgedLsn, transaction.EndLsn);
                 await checkpoints.SaveAsync(slotName, new Checkpoint(transaction.EndLsn, DateTimeOffset.UtcNow), ct);
-                status?.RecordProgress(transaction.EndLsn, lagSeconds, DateTimeOffset.UtcNow);
+                status.RecordProgress(transaction.EndLsn, lagSeconds, DateTimeOffset.UtcNow);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -196,7 +192,7 @@ internal sealed class WallabyPipeline(
             totalChanges += transaction.Changes.Count;
         }
 
-        using var activity = _instr.StartTransaction(slotName, batch, totalChanges, flushReason, lagSeconds);
+        using var activity = instrumentation.StartTransaction(slotName, batch, totalChanges, flushReason, lagSeconds);
 
         // Warn before dispatch so the divergence is on record even if a sink faults below.
         foreach (var transaction in batch)
@@ -207,7 +203,7 @@ internal sealed class WallabyPipeline(
             }
         }
 
-        _instr.RecordIngestionLag(slotName, lagSeconds);
+        instrumentation.RecordIngestionLag(slotName, lagSeconds);
 
         try
         {
@@ -220,13 +216,10 @@ internal sealed class WallabyPipeline(
 
             foreach (var ev in appEvents)
             {
-                _instr.RecordChange(slotName, ev.Action, backfill: false);
+                instrumentation.RecordChange(slotName, ev.Action, backfill: false);
             }
 
-            if (backfill is not null)
-            {
-                RecordLiveKeys(appEvents);
-            }
+            RecordLiveKeys(appEvents);
 
             await DispatchChunkedAsync(appEvents, WallabyInstrumentation.SourceLive, ct);
 
@@ -237,12 +230,12 @@ internal sealed class WallabyPipeline(
                 await ResolveAndDispatchFanoutAsync(ToAsync(batch, ct), BuildLiveKeyIndex(appEvents), ct);
             }
 
-            using (_instr.StartAck(slotName, last.EndLsn, batch.Count))
+            using (instrumentation.StartAck(slotName, last.EndLsn, batch.Count))
             {
                 await stream.AcknowledgeAsync(last.EndLsn, ct);
                 Volatile.Write(ref _lastAcknowledgedLsn, last.EndLsn);
                 await checkpoints.SaveAsync(slotName, new Checkpoint(last.EndLsn, DateTimeOffset.UtcNow), ct);
-                status?.RecordProgress(last.EndLsn, lagSeconds, DateTimeOffset.UtcNow);
+                status.RecordProgress(last.EndLsn, lagSeconds, DateTimeOffset.UtcNow);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -266,22 +259,19 @@ internal sealed class WallabyPipeline(
 
         foreach (var ev in appEvents)
         {
-            _instr.RecordChange(slotName, ev.Action, backfill: false);
+            instrumentation.RecordChange(slotName, ev.Action, backfill: false);
         }
 
         // A low watermark opens recording for its table before subsequent live changes are seen.
-        if (backfill is not null)
+        foreach (var wm in transaction.Watermarks)
         {
-            foreach (var wm in transaction.Watermarks)
+            if (wm.Prefix == WallabySchema.WatermarkLowPrefix)
             {
-                if (wm.Prefix == WallabySchema.WatermarkLowPrefix)
-                {
-                    backfill.OnLowWatermark(wm.Token);
-                }
+                backfill.OnLowWatermark(wm.Token);
             }
-
-            RecordLiveKeys(appEvents);
         }
+
+        RecordLiveKeys(appEvents);
 
         await DispatchChunkedAsync(appEvents, WallabyInstrumentation.SourceLive, ct);
 
@@ -292,14 +282,11 @@ internal sealed class WallabyPipeline(
         }
 
         // A high watermark closes the chunk: emit its surviving snapshot rows in stream order.
-        if (backfill is not null)
+        foreach (var wm in transaction.Watermarks)
         {
-            foreach (var wm in transaction.Watermarks)
+            if (wm.Prefix == WallabySchema.WatermarkHighPrefix && backfill.TryTakeHighWindow(wm.Token, out var window))
             {
-                if (wm.Prefix == WallabySchema.WatermarkHighPrefix && backfill.TryTakeHighWindow(wm.Token, out var window))
-                {
-                    await EmitBackfillChunkAsync(window, ct);
-                }
+                await EmitBackfillChunkAsync(window, ct);
             }
         }
 
@@ -331,7 +318,7 @@ internal sealed class WallabyPipeline(
             await changeEventFactory.AppendAsync(raw, page, ct);
             for (; added < page.Count; added++)
             {
-                _instr.RecordChange(slotName, page[added].Action, backfill: false);
+                instrumentation.RecordChange(slotName, page[added].Action, backfill: false);
             }
 
             if (page.Count >= maxBatchSize)
@@ -359,10 +346,7 @@ internal sealed class WallabyPipeline(
 
     private async Task DispatchPageAsync(List<ChangeEvent> page, CancellationToken ct)
     {
-        if (backfill is not null)
-        {
-            RecordLiveKeys(page);
-        }
+        RecordLiveKeys(page);
         await DispatchChunkedAsync(page, WallabyInstrumentation.SourceLive, ct);
     }
 
@@ -414,16 +398,10 @@ internal sealed class WallabyPipeline(
         await Task.CompletedTask;
     }
 
-    // Wide tails offload to the fan-out queue as the resolver cuts them; without a queue the callback is
-    // null and the resolver delivers only each binding's inline first page.
-    private readonly Func<ScopedFanoutSpec, CancellationToken, Task>? _enqueueTail = fanoutQueue is null
-        ? null
-        : fanoutQueue.EnqueueAsync;
-
     private async Task ResolveAndDispatchFanoutAsync(
         IAsyncEnumerable<RawChange> changes, IReadOnlySet<(string, DocumentKey)> liveIndex, CancellationToken ct)
     {
-        var results = await dependentResolver!.ResolveFirstPagesAsync(changes, maxBatchSize, _enqueueTail, ct);
+        var results = await dependentResolver!.ResolveFirstPagesAsync(changes, maxBatchSize, ct);
         if (results.Count == 0)
         {
             return;
@@ -433,7 +411,10 @@ internal sealed class WallabyPipeline(
         {
             if (result.RebackfillTable is { } wide)
             {
-                await RequestWholeTableRebackfillAsync(wide, ct);
+                // Warned unconditionally: the request only takes effect for a table the scheduler backfills,
+                // so an operator has to see it even when it lands as a no-op.
+                logger.FanoutKeyCapExceeded(wide.QualifiedName);
+                await backfillStore.RequestAsync(wide.QualifiedName, purge: false, ct);
                 continue;
             }
 
@@ -450,25 +431,11 @@ internal sealed class WallabyPipeline(
 
             foreach (var ev in events)
             {
-                _instr.RecordChange(slotName, ev.Action, backfill: false);
+                instrumentation.RecordChange(slotName, ev.Action, backfill: false);
             }
-            if (backfill is not null)
-            {
-                RecordLiveKeys(events);
-            }
+            RecordLiveKeys(events);
 
             await DispatchChunkedAsync(events, WallabyInstrumentation.SourceFanout, ct);
-        }
-    }
-
-    // Warned unconditionally: the request only takes effect for a table the scheduler backfills, so an
-    // operator has to see it even when it lands as a no-op.
-    private async Task RequestWholeTableRebackfillAsync(CapturedTable table, CancellationToken ct)
-    {
-        logger.FanoutKeyCapExceeded(table.QualifiedName);
-        if (backfillStore is not null)
-        {
-            await backfillStore.RequestAsync(table.QualifiedName, purge: false, ct);
         }
     }
 
@@ -478,7 +445,7 @@ internal sealed class WallabyPipeline(
         {
             // Avoid forcing DocumentKey materialization unless a backfill window is recording for the
             // same table; skipping it is the common steady-state hot path.
-            if (backfill!.IsRecording(ev.Metadata.QualifiedTableName))
+            if (backfill.IsRecording(ev.Metadata.QualifiedTableName))
             {
                 backfill.RecordLiveKey(ev.Metadata.QualifiedTableName, ev.Key);
             }
@@ -497,7 +464,7 @@ internal sealed class WallabyPipeline(
 
     private async Task EmitBackfillChunkAsync(PendingWindow window, CancellationToken ct)
     {
-        using var activity = _instr.StartBackfillChunk(window.SourceContext);
+        using var activity = instrumentation.StartBackfillChunk(window.SourceContext);
         try
         {
             var events = new List<ChangeEvent>(window.Buffer.Count);
@@ -518,7 +485,7 @@ internal sealed class WallabyPipeline(
 
             foreach (var ev in events)
             {
-                _instr.RecordChange(slotName, ev.Action, backfill: true);
+                instrumentation.RecordChange(slotName, ev.Action, backfill: true);
             }
 
             await DispatchChunkedAsync(events, WallabyInstrumentation.SourceBackfill, ct);
@@ -573,7 +540,7 @@ internal sealed class WallabyPipeline(
 
     private async Task DispatchAsync(IReadOnlyList<ChangeEvent> events, string source, CancellationToken ct)
     {
-        using var activity = _instr.StartRoute();
+        using var activity = instrumentation.StartRoute();
         activity?.SetTag("wallaby.batch.size", events.Count);
         activity?.SetTag(WallabyInstrumentation.SourceTag, source);
         var routed = await router.RouteAsync(events, ct);

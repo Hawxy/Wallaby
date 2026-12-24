@@ -41,8 +41,8 @@ internal sealed class BackfillScheduler(
     SinkPurgeRunner purger,
     BackfillSchedulerOptions options,
     ILogger logger,
-    WallabyStatus? status = null,
-    IBackfillRowEstimator? estimator = null)
+    WallabyStatus status,
+    IBackfillRowEstimator estimator)
 {
     // Base delay before retrying after a failed scheduler pass (the store itself unreachable;
     // individual table failures are handled per table), growing exponentially to a cap.
@@ -116,7 +116,7 @@ internal sealed class BackfillScheduler(
             ex =>
             {
                 logger.SchedulerPassFailed(ex);
-                status?.RecordBackfillPassFailure($"{ex.GetType().Name}: {ex.Message}");
+                status.RecordBackfillPassFailure($"{ex.GetType().Name}: {ex.Message}");
                 passDue = true;
                 return errorBackoff.Next();
             },
@@ -203,7 +203,7 @@ internal sealed class BackfillScheduler(
                             qualifiedName, BackfillStatus.InProgress, table.TransformVersion, 0,
                             DateTimeOffset.UtcNow)
                         {
-                            EstimatedRows = estimator is null ? null : await estimator.EstimateAsync(table.Table, ct),
+                            EstimatedRows = await estimator.EstimateAsync(table.Table, ct),
                             RunTargets = table.TargetKeys,
                             TargetVersions = table.TargetVersions,
                         },
@@ -316,7 +316,7 @@ internal sealed class BackfillScheduler(
         var error = $"{ex.GetType().Name}: {ex.Message}";
         var attempt = (state?.Attempts ?? 0) + 1;
         logger.BackfillTableFailed(qualifiedName, attempt, ex);
-        status?.RecordBackfillTableFailure(error, attempt);
+        status.RecordBackfillTableFailure(error, attempt);
         return await store.FailAsync(qualifiedName, error, ct);
     }
 
