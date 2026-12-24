@@ -64,23 +64,22 @@ internal sealed class BackfillScheduler(
 
         var passDue = true; // the initial due pass
         DateTimeOffset? nextRetryAt = null;
-        while (!ct.IsCancellationRequested)
-        {
-            try
+        await RetryLoop.RunAsync(
+            async token =>
             {
                 if (passDue)
                 {
-                    nextRetryAt = await RunDueBackfillsAsync(ct);
+                    nextRetryAt = await RunDueBackfillsAsync(token);
                     if (status is not null)
                     {
                         // The failure counter mirrors the worst pending table's persisted attempts, so a
                         // clean pass can't mask a failing table that is merely backed off right now.
-                        status.SetBackfillStreak(await store.MaxAttemptsAsync(ct));
+                        status.SetBackfillStreak(await store.MaxAttemptsAsync(token));
                     }
                     errorBackoff.Reset();
                 }
 
-                var requested = await store.ListRequestedAsync(ct);
+                var requested = await store.ListRequestedAsync(token);
 
                 // A request naming a table no mapping captures sits queued until a mapping for it deploys.
                 // That is legal (requests may precede a deploy), but a typo would wait forever silently, so
@@ -94,7 +93,7 @@ internal sealed class BackfillScheduler(
                 }
 
                 var due = requested.Count(mappedNames.Contains);
-                passDue = due > 0 || (nextRetryAt is { } retryAt && retryAt <= DateTimeOffset.UtcNow);
+                passDue = due > 0 || nextRetryAt <= DateTimeOffset.UtcNow;
                 if (due > 0)
                 {
                     logger.BackfillRequestsObserved(due);
@@ -110,22 +109,18 @@ internal sealed class BackfillScheduler(
                             wait = until > TimeSpan.Zero ? until : TimeSpan.Zero;
                         }
                     }
-                    await signal.WaitAsync(wait, ct);
+                    await signal.WaitAsync(wait, token);
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
+                return LoopStep.Continue;
+            },
+            ex =>
             {
                 logger.SchedulerPassFailed(ex);
                 status?.RecordBackfillPassFailure($"{ex.GetType().Name}: {ex.Message}");
-                try { await Task.Delay(errorBackoff.Next(), ct); }
-                catch (OperationCanceledException) { break; }
                 passDue = true;
-            }
-        }
+                return errorBackoff.Next();
+            },
+            ct);
     }
 
     /// <summary>

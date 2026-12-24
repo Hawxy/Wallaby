@@ -28,41 +28,35 @@ internal sealed class ControlStateWatcher(
     public async Task RunAsync(CancellationTokenSource sessionCts, CancellationToken ct)
     {
         await using var subscription = store.Subscribe();
-        while (!ct.IsCancellationRequested)
-        {
-            try
+        await RetryLoop.RunAsync(
+            async token =>
             {
-                var row = await store.ReadAsync(ct);
+                var row = await store.ReadAsync(token);
                 if (row is not null && row.State != ControlContract.StateRunning)
                 {
                     _observed = LeaderSessionOutcome.SuspendRequested;
                     logger.SuspendObserved();
                     await sessionCts.CancelAsync();
-                    return;
+                    return LoopStep.Done;
                 }
                 if ((row?.PublicationsWidened ?? false) != widenedBaseline)
                 {
                     _observed = LeaderSessionOutcome.Reconfigure;
                     logger.WideningChangeObserved(row?.PublicationsWidened ?? false);
                     await sessionCts.CancelAsync();
-                    return;
+                    return LoopStep.Done;
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
+
+                await subscription.WaitAsync(pollInterval, token);
+                return LoopStep.Continue;
+            },
+            ex =>
             {
                 // The LISTEN connection is equally unreachable, so WaitAsync would return at once; pace here.
                 logger.ControlReadFailed(ex);
-                try { await Task.Delay(pollInterval, ct); }
-                catch (OperationCanceledException) { return; }
-                continue;
-            }
-
-            await subscription.WaitAsync(pollInterval, ct);
-        }
+                return pollInterval;
+            },
+            ct);
     }
 }
 

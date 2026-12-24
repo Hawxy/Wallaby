@@ -85,10 +85,14 @@ internal sealed class WallabyRuntime
             {
                 leadership = await _clusterLock.TryAcquireAsync(_options.SlotName, ct);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
             catch (Exception ex)
             {
                 _logger.LeadershipAcquireFailed(ex);
-                await DelaySafeAsync(backoff.Next(), ct);
+                await RetryLoop.PauseAsync(backoff.Next(), ct);
                 continue;
             }
 
@@ -98,7 +102,7 @@ internal sealed class WallabyRuntime
                 backoff.Reset();
                 _status.EnterStandby(); // a standby claims no failure streaks; the transition clears them
                 _logger.Standby(_options.SlotName);
-                await DelaySafeAsync(_options.Advanced.StandbyRetryInterval, ct);
+                await RetryLoop.PauseAsync(_options.Advanced.StandbyRetryInterval, ct);
                 continue;
             }
 
@@ -148,21 +152,10 @@ internal sealed class WallabyRuntime
                         // The failure counter clears only on real progress or a clean step-down.
                         backoff.Reset();
                     }
-                    await DelaySafeAsync(backoff.Next(), ct);
+                    await RetryLoop.PauseAsync(backoff.Next(), ct);
                 }
             }
         }
-    }
-
-    private async Task DelaySafeAsync(TimeSpan delay, CancellationToken ct)
-    {
-        // A non-positive value (reachable via post-validation configuration) would throw or spin; floor it.
-        if (delay <= TimeSpan.Zero)
-        {
-            delay = TimeSpan.FromSeconds(1);
-        }
-        try { await Task.Delay(delay, ct); }
-        catch (OperationCanceledException) { }
     }
 
     private static string Describe(Exception ex) => $"{ex.GetType().Name}: {ex.Message}";

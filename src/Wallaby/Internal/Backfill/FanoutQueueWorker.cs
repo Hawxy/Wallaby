@@ -35,41 +35,36 @@ internal sealed class FanoutQueueWorker(
     {
         await using var signal = store.Subscribe();
         var backoff = new RetryBackoff(BaseErrorRetryDelay);
-        while (!ct.IsCancellationRequested)
-        {
-            try
+        await RetryLoop.RunAsync(
+            async token =>
             {
-                var drained = await DrainOnceAsync(ct);
+                var drained = await DrainOnceAsync(token);
                 backoff.Reset();
                 if (status is not null)
                 {
                     // The failure counter mirrors the worst pending job's persisted attempts, so a clean
                     // pass can't mask a failing job that is merely backed off right now.
-                    status.SetFanoutStreak(await store.MaxAttemptsAsync(ct));
+                    status.SetFanoutStreak(await store.MaxAttemptsAsync(token));
                 }
                 if (_instr.FanoutQueueDepthEnabled)
                 {
                     // Sampled once per pass into a cached field, so the metric exporter never touches the DB.
-                    _instr.RecordFanoutQueueDepth(await store.CountDueAsync(ct));
+                    _instr.RecordFanoutQueueDepth(await store.CountDueAsync(token));
                 }
                 if (drained == 0)
                 {
                     // Idle: wake the moment a job is enqueued (NOTIFY), or after the fallback interval elapses.
-                    await signal.WaitAsync(pollInterval, ct);
+                    await signal.WaitAsync(pollInterval, token);
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
+                return LoopStep.Continue;
+            },
+            ex =>
             {
                 logger.WorkerPassFailed(ex);
                 status?.RecordFanoutPassFailure($"{ex.GetType().Name}: {ex.Message}");
-                try { await Task.Delay(backoff.Next(), ct); }
-                catch (OperationCanceledException) { break; }
-            }
-        }
+                return backoff.Next();
+            },
+            ct);
     }
 
     /// <summary>Process every currently-due job exactly once; returns how many actually ran (deferred and failed jobs don't count).</summary>

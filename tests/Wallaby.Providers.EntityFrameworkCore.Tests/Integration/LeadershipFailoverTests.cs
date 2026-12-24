@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Testing;
 using Npgsql;
 using Wallaby.Abstractions;
 using Wallaby.DependencyInjection;
@@ -68,6 +70,39 @@ public class LeadershipFailoverTests(TestModelPostgresFixture pg)
                 statusA.Current.ConsecutiveLeaderFailures == 0 && statusB.Current.ConsecutiveLeaderFailures == 0),
             "a node ended with a lingering leader-failure count " +
             $"(A: {statusA.Current.ConsecutiveLeaderFailures}, B: {statusB.Current.ConsecutiveLeaderFailures})");
+    }
+
+    [Test]
+    public async Task Stopping_a_node_while_it_acquires_the_lock_logs_no_warning()
+    {
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+        var log = new FakeLogCollector();
+        var clusterLock = new BlockingLock();
+        var services = BuildServices(names, new CaptureSink());
+        services.AddLogging(b => b.AddProvider(new FakeLoggerProvider(log)));
+        services.AddSingleton<IClusterLock>(clusterLock);
+
+        await using (await WallabyTestNode.StartAsync(services))
+        {
+            await clusterLock.Acquiring.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+
+        log.GetSnapshot().Where(r => r.Level >= LogLevel.Warning).Select(r => r.Message).ShouldBeEmpty();
+    }
+
+    /// <summary>A lock whose acquire only ends on cancellation.</summary>
+    private sealed class BlockingLock : IClusterLock
+    {
+        private readonly TaskCompletionSource _acquiring = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Acquiring => _acquiring.Task;
+
+        public async Task<IClusterLockHandle?> TryAcquireAsync(string key, CancellationToken ct)
+        {
+            _acquiring.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return null;
+        }
     }
 
     private ServiceCollection BuildServices(WallabyNames names, CaptureSink capture)
