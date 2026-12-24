@@ -246,7 +246,7 @@ internal sealed class LeaderSession(
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            bootstrap?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            bootstrap.Fail(ex);
             throw;
         }
     }

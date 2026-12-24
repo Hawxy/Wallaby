@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Wallaby.Diagnostics;
@@ -101,8 +100,7 @@ internal sealed class PostgresSelfConfigurator(
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.AddException(ex);
+            activity.Fail(ex);
             throw;
         }
     }

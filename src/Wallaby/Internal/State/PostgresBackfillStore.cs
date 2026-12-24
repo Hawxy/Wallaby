@@ -1,3 +1,4 @@
+using System.Data;
 using Npgsql;
 using Wallaby.Abstractions;
 using Wallaby.Client.Internal;
@@ -8,17 +9,22 @@ namespace Wallaby.Internal.State;
 /// <summary>Stores per-table backfill state in <c>wallaby.backfill_state</c>.</summary>
 internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBackfillStateStore
 {
+    // Every column Read maps.
+    private const string Columns =
+        "table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, " +
+        "next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets, target_versions";
+
     public async Task<BackfillState?> GetAsync(string tableQualifiedName, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets, target_versions FROM wallaby.backfill_state WHERE table_qualified = @t",
+            $"SELECT {Columns} FROM wallaby.backfill_state WHERE table_qualified = @t",
             connection);
         cmd.Parameters.AddWithValue("t", tableQualifiedName);
 
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        return await reader.ReadAsync(ct) ? Read(reader, tableQualifiedName) : null;
+        return await reader.ReadAsync(ct) ? Read(reader) : null;
     }
 
     public async Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
@@ -26,14 +32,14 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, status, transform_version, cursor_json, rows_copied, updated_at, purge, attempts, next_attempt_at, last_error, estimated_rows, started_at, run_targets, completed_targets, target_versions FROM wallaby.backfill_state",
+            $"SELECT {Columns} FROM wallaby.backfill_state",
             connection);
 
         var results = new List<BackfillState>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            results.Add(Read(reader, reader.GetString(0), columnOffset: 1));
+            results.Add(Read(reader));
         }
         return results;
     }
@@ -203,34 +209,25 @@ internal sealed class PostgresBackfillStore(NpgsqlDataSource dataSource) : IBack
     public INotifySubscription Subscribe()
         => new PostgresChannelSubscription(dataSource, WallabySchema.BackfillNotifyChannel);
 
-    private static BackfillState Read(NpgsqlDataReader reader, string tableQualified, int columnOffset = 0)
-    {
-        var status = Enum.Parse<BackfillStatus>(reader.GetString(columnOffset + 0));
-        var transformVersion = reader.IsDBNull(columnOffset + 1) ? null : reader.GetString(columnOffset + 1);
-        var cursorJson = reader.IsDBNull(columnOffset + 2) ? null : reader.GetString(columnOffset + 2);
-        var rowsCopied = reader.GetInt64(columnOffset + 3);
-        var updatedAt = reader.GetFieldValue<DateTime>(columnOffset + 4);
-        var purge = reader.GetBoolean(columnOffset + 5);
-        var attempts = reader.GetInt32(columnOffset + 6);
-        var nextAttemptAt = reader.GetFieldValue<DateTime>(columnOffset + 7);
-        var lastError = reader.IsDBNull(columnOffset + 8) ? null : reader.GetString(columnOffset + 8);
-        var estimatedRows = reader.IsDBNull(columnOffset + 9) ? (long?)null : reader.GetInt64(columnOffset + 9);
-        var startedAt = reader.IsDBNull(columnOffset + 10)
-            ? (DateTimeOffset?)null
-            : new DateTimeOffset(DateTime.SpecifyKind(reader.GetFieldValue<DateTime>(columnOffset + 10), DateTimeKind.Utc));
-        return new BackfillState(
-            tableQualified, status, transformVersion, rowsCopied,
-            new DateTimeOffset(DateTime.SpecifyKind(updatedAt, DateTimeKind.Utc)), purge,
-            attempts, new DateTimeOffset(DateTime.SpecifyKind(nextAttemptAt, DateTimeKind.Utc)), lastError)
+    private static BackfillState Read(NpgsqlDataReader reader)
+        => new(
+            reader.GetString("table_qualified"),
+            Enum.Parse<BackfillStatus>(reader.GetString("status")),
+            reader.GetNullable<string>("transform_version"),
+            reader.GetInt64("rows_copied"),
+            reader.GetFieldValue<DateTimeOffset>("updated_at"),
+            reader.GetBoolean("purge"),
+            reader.GetInt32("attempts"),
+            reader.GetFieldValue<DateTimeOffset>("next_attempt_at"),
+            reader.GetNullable<string>("last_error"))
         {
-            CursorJson = cursorJson,
-            EstimatedRows = estimatedRows,
-            StartedAt = startedAt,
-            RunTargets = reader.IsDBNull(columnOffset + 11) ? null : reader.GetFieldValue<string[]>(columnOffset + 11),
-            CompletedTargets = reader.IsDBNull(columnOffset + 12) ? null : reader.GetFieldValue<string[]>(columnOffset + 12),
-            TargetVersions = reader.IsDBNull(columnOffset + 13)
-                ? null
-                : BackfillVersioning.Deserialize(reader.GetString(columnOffset + 13)),
+            CursorJson = reader.GetNullable<string>("cursor_json"),
+            EstimatedRows = reader.GetNullable<long?>("estimated_rows"),
+            StartedAt = reader.GetNullable<DateTimeOffset?>("started_at"),
+            RunTargets = reader.GetNullable<string[]>("run_targets"),
+            CompletedTargets = reader.GetNullable<string[]>("completed_targets"),
+            TargetVersions = reader.GetNullable<string>("target_versions") is { } versions
+                ? BackfillVersioning.Deserialize(versions)
+                : null,
         };
-    }
 }
