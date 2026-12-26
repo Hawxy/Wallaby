@@ -74,7 +74,7 @@ internal sealed class LeaderSession(
         // bootstrap reconciles to it, and the watcher bounces the session when the flag flips, so a flip
         // between here and the watcher's first read cannot be missed.
         var controlRow = await controlStore.ReadAsync(ct);
-        if (controlRow is not null && controlRow.State != ControlContract.StateRunning)
+        if (controlRow is { IsRunning: false })
         {
             return LeaderSessionOutcome.SuspendRequested;
         }

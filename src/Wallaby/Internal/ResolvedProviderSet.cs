@@ -101,17 +101,17 @@ internal sealed class ResolvedProviderSet
         var tables = new List<CapturedTable>();
         var bindings = new List<DependentBinding>();
         var paths = new List<DependentPathBinding>();
-        var tableOwners = new Dictionary<(string Schema, string Table), string>();
+        var tableOwners = new Dictionary<QualifiedTable, string>();
         var typeOwners = new Dictionary<Type, string>();
         foreach (var provider in providers)
         {
             foreach (var table in provider.Plan.Model.Tables)
             {
-                if (!tableOwners.TryAdd((table.Schema, table.TableName), provider.Name))
+                if (!tableOwners.TryAdd(new(table.Schema, table.TableName), provider.Name))
                 {
                     throw new WallabyConfigurationException(
                         $"Table '{table.QualifiedName}' is captured by both provider " +
-                        $"'{tableOwners[(table.Schema, table.TableName)]}' and provider '{provider.Name}'. " +
+                        $"'{tableOwners[new(table.Schema, table.TableName)]}' and provider '{provider.Name}'. " +
                         "A table can only be captured by one provider.");
                 }
                 // Within one provider a CLR type may back several tables (primary + dependent); only a

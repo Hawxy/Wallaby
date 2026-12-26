@@ -1,3 +1,5 @@
+using Wallaby.Providers;
+
 namespace Wallaby.Model;
 
 /// <summary>
@@ -7,11 +9,11 @@ namespace Wallaby.Model;
 /// </summary>
 public sealed class WallabyModel
 {
-    private readonly Dictionary<(string Schema, string Table), CapturedTable> _byQualifiedName;
+    private readonly Dictionary<QualifiedTable, CapturedTable> _byQualifiedName;
     private readonly Dictionary<Type, CapturedTable> _byClrType;
-    private readonly Dictionary<(string Schema, string Table), List<DependentBinding>> _bindingsByDependentTable;
-    private readonly Dictionary<(string Schema, string Table), List<DependentPathBinding>> _pathsByStartTable;
-    private readonly Dictionary<(string Schema, string Table), string[]> _nonKeyLookupColumns;
+    private readonly Dictionary<QualifiedTable, List<DependentBinding>> _bindingsByDependentTable;
+    private readonly Dictionary<QualifiedTable, List<DependentPathBinding>> _pathsByStartTable;
+    private readonly Dictionary<QualifiedTable, string[]> _nonKeyLookupColumns;
 
     /// <summary>Create a model with no dependent fan-out bindings.</summary>
     public WallabyModel(IReadOnlyList<CapturedTable> tables)
@@ -29,14 +31,14 @@ public sealed class WallabyModel
         DependentPaths = dependentPaths ?? [];
         Warnings = warnings ?? [];
 
-        _byQualifiedName = tables.ToDictionary(t => (t.Schema, t.TableName));
+        _byQualifiedName = tables.ToDictionary(t => new QualifiedTable(t.Schema, t.TableName));
         // A CLR type may be shared across primary/dependent captures; the first (primary) capture wins.
         _byClrType = tables.GroupBy(t => t.EntityClrType).ToDictionary(g => g.Key, g => g.First());
 
-        _bindingsByDependentTable = new Dictionary<(string, string), List<DependentBinding>>();
+        _bindingsByDependentTable = new Dictionary<QualifiedTable, List<DependentBinding>>();
         foreach (var binding in dependentBindings)
         {
-            var key = (binding.DependentTable.Schema, binding.DependentTable.TableName);
+            var key = new QualifiedTable(binding.DependentTable.Schema, binding.DependentTable.TableName);
             if (!_bindingsByDependentTable.TryGetValue(key, out var list))
             {
                 list = [];
@@ -46,15 +48,15 @@ public sealed class WallabyModel
         }
 
         _pathsByStartTable = DependentPaths
-            .GroupBy(p => (p.StartTable.Schema, p.StartTable.TableName))
+            .GroupBy(p => new QualifiedTable(p.StartTable.Schema, p.StartTable.TableName))
             .ToDictionary(g => g.Key, g => g.ToList());
 
         // Every column a fan-out reads from a changed row, per source table.
         var readColumns = dependentBindings
             .Select(b => (Table: b.DependentTable, Columns: b.Lookup.Select(l => l.DependentColumn)))
             .Concat(DependentPaths.Select(p => (Table: p.StartTable, Columns: p.StartColumns.AsEnumerable())));
-        _nonKeyLookupColumns = new Dictionary<(string, string), string[]>();
-        foreach (var group in readColumns.GroupBy(r => (r.Table.Schema, r.Table.TableName)))
+        _nonKeyLookupColumns = new Dictionary<QualifiedTable, string[]>();
+        foreach (var group in readColumns.GroupBy(r => new QualifiedTable(r.Table.Schema, r.Table.TableName)))
         {
             var table = group.First().Table;
             var outsideKey = group
@@ -89,7 +91,7 @@ public sealed class WallabyModel
 
     /// <summary>Find a captured table by schema and name, or null if not captured.</summary>
     public CapturedTable? FindByRelation(string schema, string table)
-        => _byQualifiedName.GetValueOrDefault((schema, table));
+        => _byQualifiedName.GetValueOrDefault(new(schema, table));
 
     /// <summary>Find a captured table by mapped entity type, or null if not captured.</summary>
     public CapturedTable? FindByClrType(Type entityClrType)
@@ -97,13 +99,13 @@ public sealed class WallabyModel
 
     /// <summary>Bindings whose dependent table matches; empty when the table is not a fan-out source.</summary>
     public IReadOnlyList<DependentBinding> FindBindingsForDependent(string schema, string table)
-        => _bindingsByDependentTable.TryGetValue((schema, table), out var list)
+        => _bindingsByDependentTable.TryGetValue(new(schema, table), out var list)
             ? list
             : Array.Empty<DependentBinding>();
 
     /// <summary>Path bindings that start at the table; empty when no path starts there.</summary>
     public IReadOnlyList<DependentPathBinding> FindPathsFromStart(string schema, string table)
-        => _pathsByStartTable.TryGetValue((schema, table), out var list)
+        => _pathsByStartTable.TryGetValue(new(schema, table), out var list)
             ? list
             : Array.Empty<DependentPathBinding>();
 
@@ -114,7 +116,7 @@ public sealed class WallabyModel
     /// key column, or the table is not a fan-out source.
     /// </summary>
     public IReadOnlyList<string> FindNonKeyLookupColumns(string schema, string table)
-        => _nonKeyLookupColumns.TryGetValue((schema, table), out var columns)
+        => _nonKeyLookupColumns.TryGetValue(new(schema, table), out var columns)
             ? columns
             : Array.Empty<string>();
 }

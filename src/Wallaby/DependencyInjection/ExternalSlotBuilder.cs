@@ -30,7 +30,7 @@ public sealed class ExternalSlotBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(schema);
         ArgumentException.ThrowIfNullOrWhiteSpace(table);
-        _registration.TableNames.Add((schema, table));
+        _registration.TableNames.Add(new(schema, table));
         return this;
     }
 
@@ -78,7 +78,7 @@ public sealed class ExternalSlotBuilder
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(schema);
         ArgumentException.ThrowIfNullOrWhiteSpace(table);
-        _registration.ExcludedTableNames.Add((schema, table));
+        _registration.ExcludedTableNames.Add(new(schema, table));
         return this;
     }
 }

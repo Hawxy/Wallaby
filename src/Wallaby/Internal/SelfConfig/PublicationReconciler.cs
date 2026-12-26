@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using Wallaby.Providers;
 
 namespace Wallaby.Internal.SelfConfig;
 
@@ -17,13 +18,9 @@ internal readonly record struct PublicationEnsureResult(
 /// physical columns the server filters out of the stream (never decoded or sent).
 /// </summary>
 internal sealed record NarrowedPublicationTable(
-    string Schema,
-    string Table,
+    QualifiedTable Table,
     IReadOnlyList<string> PublishedColumns,
-    IReadOnlyList<string> FilteredColumns)
-{
-    public string QualifiedName => $"{Schema}.{Table}";
-}
+    IReadOnlyList<string> FilteredColumns);
 
 /// <summary>
 /// Creates a publication for the desired table set, or reconciles an existing one: membership drift is
@@ -130,8 +127,8 @@ internal sealed class PublicationReconciler(ILogger logger)
             return (candidates, []);
         }
 
-        var catalog = new Dictionary<(string Schema, string Table), TableCatalogInfo>();
-        var physicalColumns = new Dictionary<(string Schema, string Table), string[]>();
+        var catalog = new Dictionary<QualifiedTable, TableCatalogInfo>();
+        var physicalColumns = new Dictionary<QualifiedTable, string[]>();
         await using (var cmd = new NpgsqlCommand(
             """
             SELECT n.nspname, c.relname, c.relkind::text, c.relreplident::text,
@@ -148,12 +145,12 @@ internal sealed class PublicationReconciler(ILogger logger)
             """,
             connection))
         {
-            cmd.Parameters.AddWithValue("schemas", candidates.Select(c => c.Schema).ToArray());
-            cmd.Parameters.AddWithValue("tables", candidates.Select(c => c.Table).ToArray());
+            cmd.Parameters.AddWithValue("schemas", candidates.Select(c => c.Table.Schema).ToArray());
+            cmd.Parameters.AddWithValue("tables", candidates.Select(c => c.Table.Table).ToArray());
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                var key = (reader.GetString(0), reader.GetString(1));
+                var key = new QualifiedTable(reader.GetString(0), reader.GetString(1));
                 catalog[key] = new TableCatalogInfo(
                     reader.GetString(2),
                     reader.GetString(3),
@@ -167,7 +164,7 @@ internal sealed class PublicationReconciler(ILogger logger)
         foreach (var candidate in candidates)
         {
             var (effective, warning) = ColumnListPlanner.Plan(
-                candidate, catalog.GetValueOrDefault((candidate.Schema, candidate.Table)));
+                candidate, catalog.GetValueOrDefault(candidate.Table));
             if (warning is not null)
             {
                 warnings?.Add(warning);
@@ -176,10 +173,10 @@ internal sealed class PublicationReconciler(ILogger logger)
             resolved.Add(effective);
 
             if (effective.Columns is not null &&
-                physicalColumns.TryGetValue((candidate.Schema, candidate.Table), out var physical))
+                physicalColumns.TryGetValue(candidate.Table, out var physical))
             {
                 narrowed.Add(new NarrowedPublicationTable(
-                    candidate.Schema, candidate.Table, effective.Columns,
+                    candidate.Table, effective.Columns,
                     physical.Where(c => !effective.Columns.Contains(c, StringComparer.Ordinal)).ToList()));
             }
         }
@@ -194,7 +191,7 @@ internal sealed class PublicationReconciler(ILogger logger)
     {
         // prattrs (not pg_publication_tables.attnames) is the source of truth: attnames expands to all
         // columns for a whole-table member, hiding the difference from an explicit all-columns list.
-        var current = new Dictionary<(string Schema, string Table), HashSet<string>?>();
+        var current = new Dictionary<QualifiedTable, HashSet<string>?>();
         await using (var cmd = new NpgsqlCommand(
             """
             SELECT n.nspname, c.relname,
@@ -215,22 +212,21 @@ internal sealed class PublicationReconciler(ILogger logger)
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                current[(reader.GetString(0), reader.GetString(1))] = reader.IsDBNull(2)
+                current[new(reader.GetString(0), reader.GetString(1))] = reader.IsDBNull(2)
                     ? null
                     : new HashSet<string>(reader.GetFieldValue<string[]>(2), StringComparer.Ordinal);
             }
         }
 
-        var desired = desiredTables.ToDictionary(d => (d.Schema, d.Table));
-        var toAdd = desiredTables.Where(d => !current.ContainsKey((d.Schema, d.Table))).ToList();
-        var toDrop = current.Keys.Where(c => !desired.ContainsKey(c)).ToList();
+        var toAdd = desiredTables.Where(d => !current.ContainsKey(d.Table)).ToList();
+        var toDrop = current.Keys.Except(desiredTables.Select(d => d.Table)).ToList();
 
         // Column comparison is by set: prattrs order is DDL order, not model order, and re-issuing
         // DDL on mere ordering differences would break reconcile idempotency.
         var columnDrift = new List<PublicationTableSpec>();
         foreach (var spec in desiredTables)
         {
-            if (!current.TryGetValue((spec.Schema, spec.Table), out var currentColumns))
+            if (!current.TryGetValue(spec.Table, out var currentColumns))
             {
                 continue;
             }
@@ -250,14 +246,14 @@ internal sealed class PublicationReconciler(ILogger logger)
                 await ExecutePublicationDdlAsync(
                     connection, pub,
                     $"ALTER PUBLICATION {PgExec.QuoteIdentifier(pub)} ADD TABLE {FormatTableClause(spec)}", ct);
-                logger.TableAddedToPublication(spec.QualifiedName, pub);
+                logger.TableAddedToPublication(spec.Table.QualifiedName, pub);
             }
-            foreach (var (schema, table) in toDrop)
+            foreach (var table in toDrop)
             {
                 await PgExec.ExecuteAsync(
                     connection,
-                    $"ALTER PUBLICATION {PgExec.QuoteIdentifier(pub)} DROP TABLE {PgExec.QuoteTable(schema, table)}", ct);
-                logger.TableDroppedFromPublication($"{schema}.{table}", pub);
+                    $"ALTER PUBLICATION {PgExec.QuoteIdentifier(pub)} DROP TABLE {PgExec.QuoteTable(table.Schema, table.Table)}", ct);
+                logger.TableDroppedFromPublication(table.QualifiedName, pub);
             }
             return;
         }
@@ -272,27 +268,27 @@ internal sealed class PublicationReconciler(ILogger logger)
 
         foreach (var spec in toAdd)
         {
-            logger.TableAddedToPublication(spec.QualifiedName, pub);
+            logger.TableAddedToPublication(spec.Table.QualifiedName, pub);
         }
-        foreach (var (schema, table) in toDrop)
+        foreach (var table in toDrop)
         {
-            logger.TableDroppedFromPublication($"{schema}.{table}", pub);
+            logger.TableDroppedFromPublication(table.QualifiedName, pub);
         }
         foreach (var spec in columnDrift)
         {
             if (spec.Columns is null)
             {
-                logger.PublicationColumnListRemoved(spec.QualifiedName, pub);
+                logger.PublicationColumnListRemoved(spec.Table.QualifiedName, pub);
             }
             else
             {
-                logger.PublicationColumnListChanged(spec.QualifiedName, pub, spec.Columns.Count);
+                logger.PublicationColumnListChanged(spec.Table.QualifiedName, pub, spec.Columns.Count);
             }
         }
     }
 
     private static string FormatTableClause(PublicationTableSpec spec)
-        => PgExec.QuoteTable(spec.Schema, spec.Table) + (spec.Columns is null
+        => PgExec.QuoteTable(spec.Table.Schema, spec.Table.Table) + (spec.Columns is null
             ? ""
             : " (" + string.Join(", ", spec.Columns.Select(PgExec.QuoteIdentifier)) + ")");
 

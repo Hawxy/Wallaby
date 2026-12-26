@@ -19,19 +19,19 @@ namespace Wallaby.Providers.Marten.Internal;
 /// </summary>
 internal sealed class MartenRowMaterializer : IRowMaterializer
 {
-    private readonly Dictionary<(string Schema, string Table), MartenTablePlan> _plans;
+    private readonly Dictionary<QualifiedTable, MartenTablePlan> _plans;
     private readonly ISerializer _serializer;
 
     public MartenRowMaterializer(IEnumerable<MartenTablePlan> plans, ISerializer serializer)
     {
-        _plans = plans.ToDictionary(p => (p.Table.Schema, p.Table.TableName));
+        _plans = plans.ToDictionary(p => new QualifiedTable(p.Table.Schema, p.Table.TableName));
         _serializer = serializer;
     }
 
     public bool TryMaterialize(RawChange change, [NotNullWhen(true)] out MaterializedRow? row)
     {
         row = null;
-        if (!_plans.TryGetValue((change.Schema, change.TableName), out var plan))
+        if (!_plans.TryGetValue(new(change.Schema, change.TableName), out var plan))
         {
             return false; // table not part of the model — benign skip
         }

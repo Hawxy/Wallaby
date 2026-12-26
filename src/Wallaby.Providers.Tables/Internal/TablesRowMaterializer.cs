@@ -12,16 +12,16 @@ namespace Wallaby.Providers.Tables.Internal;
 /// </summary>
 internal sealed class TablesRowMaterializer : IRowMaterializer
 {
-    private readonly Dictionary<(string Schema, string Table), TablePlan> _plans;
+    private readonly Dictionary<QualifiedTable, TablePlan> _plans;
 
     public TablesRowMaterializer(IEnumerable<TablePlan> plans)
     {
-        _plans = plans.ToDictionary(p => (p.Table.Schema, p.Table.TableName));
+        _plans = plans.ToDictionary(p => new QualifiedTable(p.Table.Schema, p.Table.TableName));
     }
 
     public bool TryMaterialize(RawChange change, [NotNullWhen(true)] out MaterializedRow? row)
     {
-        if (!_plans.TryGetValue((change.Schema, change.TableName), out var plan))
+        if (!_plans.TryGetValue(new(change.Schema, change.TableName), out var plan))
         {
             row = null;
             return false;

@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging;
-using Wallaby.Client.Internal;
 using Wallaby.Hosting;
 
 namespace Wallaby.Internal.Control;
@@ -32,7 +31,7 @@ internal sealed class ControlStateWatcher(
             async token =>
             {
                 var row = await store.ReadAsync(token);
-                if (row is not null && row.State != ControlContract.StateRunning)
+                if (row is { IsRunning: false })
                 {
                     _observed = LeaderSessionOutcome.SuspendRequested;
                     logger.SuspendObserved();

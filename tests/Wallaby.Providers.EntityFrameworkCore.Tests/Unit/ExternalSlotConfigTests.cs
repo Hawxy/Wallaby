@@ -160,14 +160,14 @@ public class ExternalSlotConfigTests
         await using var ctx = TestModelFactory.CreateModelOnlyContext();
 
         var registration = new ExternalSlotRegistration { SlotName = "elt" };
-        registration.TableNames.Add(("public", "products"));
+        registration.TableNames.Add(new("public", "products"));
         registration.EntityTypes.Add(typeof(Order)); // maps to sales.orders
 
         var specs = ExternalSlotResolver.Resolve(new[] { registration }, [("EntityFrameworkCore", new EfCoreModelProvider(ctx.Model))]);
 
         specs.Count.ShouldBe(1);
         specs[0].PublicationName.ShouldBe("elt_pub"); // defaulted from slot name
-        var tables = specs[0].Tables.Select(t => $"{t.Schema}.{t.Table}").OrderBy(n => n).ToList();
+        var tables = specs[0].Tables.Select(t => t.QualifiedName).OrderBy(n => n).ToList();
         tables.ShouldBe(new[] { "public.products", "sales.orders" }, ignoreOrder: true);
     }
 
@@ -177,7 +177,7 @@ public class ExternalSlotConfigTests
         await using var ctx = TestModelFactory.CreateModelOnlyContext();
 
         var registration = new ExternalSlotRegistration { SlotName = "elt" };
-        registration.TableNames.Add(("public", "products"));
+        registration.TableNames.Add(new("public", "products"));
         registration.EntityTypes.Add(typeof(Product)); // also public.products
 
         var specs = ExternalSlotResolver.Resolve(new[] { registration }, [("EntityFrameworkCore", new EfCoreModelProvider(ctx.Model))]);
@@ -202,13 +202,13 @@ public class ExternalSlotConfigTests
     {
         // Provision-only: no EF model available, ForTable(...) declarations still resolve.
         var registration = new ExternalSlotRegistration { SlotName = "elt" };
-        registration.TableNames.Add(("public", "orders"));
+        registration.TableNames.Add(new("public", "orders"));
 
         var specs = ExternalSlotResolver.Resolve(new[] { registration }, modelProviders: []);
 
         specs.Count.ShouldBe(1);
         specs[0].PublicationName.ShouldBe("elt_pub");
-        var tables = specs[0].Tables.Select(t => $"{t.Schema}.{t.Table}").ToList();
+        var tables = specs[0].Tables.Select(t => t.QualifiedName).ToList();
         tables.ShouldBe(new[] { "public.orders" }, ignoreOrder: true);
     }
 
@@ -251,20 +251,20 @@ public class ExternalSlotConfigTests
 
         config.ExternalSlots[0].AllEntities.ShouldBeTrue();
         config.ExternalSlots[0].ExcludedEntityTypes.ShouldBe([typeof(Product)]);
-        config.ExternalSlots[0].ExcludedTableNames.ShouldBe([("sales", "orders")]);
+        config.ExternalSlots[0].ExcludedTableNames.ShouldBe([new("sales", "orders")]);
     }
 
     private static IReadOnlyList<(string Name, IWallabyModelProvider Provider)> EfProvider(AppDbContext ctx)
         => [("EntityFrameworkCore", new EfCoreModelProvider(ctx.Model))];
 
-    private static List<string> Names(ExternalSlotSpec spec) => spec.Tables.Select(t => $"{t.Schema}.{t.Table}").ToList();
+    private static List<string> Names(ExternalSlotSpec spec) => spec.Tables.Select(t => t.QualifiedName).ToList();
 
     [Test]
     public async Task Resolver_expands_ForAllEntities_to_every_model_table()
     {
         await using var ctx = TestModelFactory.CreateModelOnlyContext();
         var registration = new ExternalSlotRegistration { SlotName = "elt", AllEntities = true };
-        registration.TableNames.Add(("legacy", "invoices"));
+        registration.TableNames.Add(new("legacy", "invoices"));
 
         var specs = ExternalSlotResolver.Resolve([registration], EfProvider(ctx));
 
@@ -282,8 +282,8 @@ public class ExternalSlotConfigTests
         await using var ctx = TestModelFactory.CreateModelOnlyContext();
         var registration = new ExternalSlotRegistration { SlotName = "elt", AllEntities = true };
         registration.ExcludedEntityTypes.Add(typeof(Order));
-        registration.ExcludedTableNames.Add(("public", "customers"));
-        registration.ExcludedTableNames.Add(("public", "product_labels")); // no CLR type: by name only
+        registration.ExcludedTableNames.Add(new("public", "customers"));
+        registration.ExcludedTableNames.Add(new("public", "product_labels")); // no CLR type: by name only
 
         var specs = ExternalSlotResolver.Resolve([registration], EfProvider(ctx));
 
@@ -300,7 +300,7 @@ public class ExternalSlotConfigTests
     {
         await using var ctx = TestModelFactory.CreateModelOnlyContext();
         var registration = new ExternalSlotRegistration { SlotName = "elt", AllEntities = true };
-        registration.ExcludedTableNames.Add(("public", "orders")); // lives in the sales schema
+        registration.ExcludedTableNames.Add(new("public", "orders")); // lives in the sales schema
 
         var ex = Should.Throw<WallabyConfigurationException>(() => ExternalSlotResolver.Resolve([registration], EfProvider(ctx)));
 
@@ -314,7 +314,7 @@ public class ExternalSlotConfigTests
         await using var ctx = TestModelFactory.CreateModelOnlyContext();
         var registration = new ExternalSlotRegistration { SlotName = "elt", AllEntities = true };
         registration.EntityTypes.Add(typeof(Product));
-        registration.ExcludedTableNames.Add(("public", "products"));
+        registration.ExcludedTableNames.Add(new("public", "products"));
 
         Should.Throw<WallabyConfigurationException>(() => ExternalSlotResolver.Resolve([registration], EfProvider(ctx)))
             .Message.ShouldContain("also declares");
@@ -327,7 +327,7 @@ public class ExternalSlotConfigTests
         var registration = new ExternalSlotRegistration { SlotName = "elt", AllEntities = true };
         foreach (var table in new EfCoreModelProvider(ctx.Model).ResolveAllTables())
         {
-            registration.ExcludedTableNames.Add((table.Schema, table.Table));
+            registration.ExcludedTableNames.Add(table);
         }
 
         Should.Throw<WallabyConfigurationException>(() => ExternalSlotResolver.Resolve([registration], EfProvider(ctx)))

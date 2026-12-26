@@ -115,7 +115,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
                 PublicationName = names.Publication,
                 ExternalSlots =
                 [
-                    new ExternalSlotSpec(extSlot, extPub, [("public", "products"), ("public", "customers")]),
+                    new ExternalSlotSpec(extSlot, extPub, [new("public", "products"), new("public", "customers")]),
                 ],
             },
             NullLogger.Instance);
@@ -165,7 +165,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             {
                 SlotName = primarySlot,
                 PublicationName = primaryPub,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products"), ("public", "customers")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products"), new("public", "customers")])],
             },
             NullLogger.Instance);
 
@@ -250,7 +250,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         names.TrackExternal(extSlot, extPub);
         var model = BuildTestModel();
 
-        PostgresSelfConfigurator Make(params (string Schema, string Table)[] tables) => new(
+        PostgresSelfConfigurator Make(params QualifiedTable[] tables) => new(
             pg.DataSource,
             new SelfConfigOptions
             {
@@ -260,13 +260,13 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             },
             NullLogger.Instance);
 
-        var first = await Make(("public", "products"), ("public", "customers"))
+        var first = await Make(new("public", "products"), new("public", "customers"))
             .EnsureConfiguredAsync(model, CancellationToken.None);
         first.ExternalSlots[0].SlotCreated.ShouldBeTrue();
         first.ExternalSlots[0].PublicationCreated.ShouldBeTrue();
 
         // Re-run with a changed table set: 'customers' dropped, 'categories' added; slot/pub reused.
-        var second = await Make(("public", "products"), ("public", "categories"))
+        var second = await Make(new("public", "products"), new("public", "categories"))
             .EnsureConfiguredAsync(model, CancellationToken.None);
         second.ExternalSlots[0].SlotCreated.ShouldBeFalse();
         second.ExternalSlots[0].PublicationCreated.ShouldBeFalse();
@@ -313,7 +313,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             {
                 SlotName = names.Slot,
                 PublicationName = names.Publication,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products")])],
             },
             NullLogger.Instance);
 
@@ -352,7 +352,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             {
                 SlotName = names.Slot,
                 PublicationName = names.Publication,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products")])],
             },
             NullLogger.Instance);
 

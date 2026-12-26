@@ -15,7 +15,14 @@ internal sealed record ControlRow(
     bool PublicationsWidened = false,
     DateTimeOffset? WidenedAt = null,
     string? WidenedBy = null,
-    bool PurgeOnResume = false);
+    bool PurgeOnResume = false)
+{
+    /// <summary>
+    /// No suspension is requested or in force. An absent row also means running, so test for a suspension
+    /// with <c>row is { IsRunning: false }</c>.
+    /// </summary>
+    public bool IsRunning => State == ControlContract.StateRunning;
+}
 
 /// <summary>A <c>wallaby.slot_registry</c> entry joined against the server's live slot catalog.</summary>
 internal sealed record ManagedSlotRow(
@@ -441,7 +448,7 @@ internal static class ControlOperations
         {
             ct.ThrowIfCancellationRequested();
             var row = await ReadAsync(dataSource, ct);
-            if (row is null || row.State == ControlContract.StateRunning)
+            if (row is null or { IsRunning: true })
             {
                 return false;
             }

@@ -3,6 +3,7 @@ using Npgsql;
 using Wallaby.Diagnostics;
 using Wallaby.Internal.State;
 using Wallaby.Model;
+using Wallaby.Providers;
 
 namespace Wallaby.Internal.SelfConfig;
 
@@ -71,10 +72,9 @@ internal sealed class PostgresSelfConfigurator(
             }
             foreach (var narrowedTable in publication.NarrowedTables)
             {
-                var entity = model.Tables.FirstOrDefault(
-                    t => t.Schema == narrowedTable.Schema && t.TableName == narrowedTable.Table);
+                var entity = model.FindByRelation(narrowedTable.Table.Schema, narrowedTable.Table.Table);
                 logger.PublicationColumnsFiltered(
-                    narrowedTable.QualifiedName,
+                    narrowedTable.Table.QualifiedName,
                     entity?.EntityClrType.Name ?? "?",
                     options.PublicationName,
                     narrowedTable.PublishedColumns.Count,
@@ -140,7 +140,7 @@ internal sealed class PostgresSelfConfigurator(
             // External publications always publish whole tables: their consumers are third-party tools
             // that expect full rows, not Wallaby's capture model.
             var tables = spec.Tables
-                .Select(t => PublicationTableSpec.WholeTable(t.Schema, t.Table))
+                .Select(t => new PublicationTableSpec(t, Columns: null))
                 .ToList();
             var publication = await _publications.EnsureAsync(
                 connection, spec.PublicationName, tables, reconcile: true, publishGeneratedColumns: false,
@@ -168,10 +168,11 @@ internal sealed class PostgresSelfConfigurator(
             // Only deliberately narrowed tables are listed. A list pins every column in it against
             // ALTER/DROP COLUMN, so a table whose capture set merely reflects the columns its entity
             // happens to map would pay that cost to filter nothing the user asked to filter.
-            yield return listEligible && table.ColumnsNarrowed && !NeedsFullReplicaIdentity(model, table)
-                ? new PublicationTableSpec(
-                    table.Schema, table.TableName, [.. table.Columns.Select(c => c.ColumnName)])
-                : PublicationTableSpec.WholeTable(table.Schema, table.TableName);
+            yield return new PublicationTableSpec(
+                new(table.Schema, table.TableName),
+                listEligible && table.ColumnsNarrowed && !NeedsFullReplicaIdentity(model, table)
+                    ? [.. table.Columns.Select(c => c.ColumnName)]
+                    : null);
         }
     }
 
@@ -185,7 +186,7 @@ internal sealed class PostgresSelfConfigurator(
         NpgsqlConnection connection, WallabyModel model, bool storedPublishable, CancellationToken ct)
     {
         var captured = model.Tables.ToDictionary(
-            t => (t.Schema, t.TableName),
+            t => new QualifiedTable(t.Schema, t.TableName),
             t => t.Columns.Select(c => c.ColumnName).ToHashSet(StringComparer.Ordinal));
 
         var stored = new List<string>();
@@ -206,13 +207,13 @@ internal sealed class PostgresSelfConfigurator(
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                var key = (reader.GetString(0), reader.GetString(1));
+                var table = new QualifiedTable(reader.GetString(0), reader.GetString(1));
                 var column = reader.GetString(2);
-                if (!captured[key].Contains(column))
+                if (!captured[table].Contains(column))
                 {
                     continue;
                 }
-                var qualified = $"{key.Item1}.{key.Item2}.{column}";
+                var qualified = $"{table.QualifiedName}.{column}";
                 // 's' stored, 'v' virtual (PG18+).
                 if (reader.GetString(3) == "s" && storedPublishable)
                 {
@@ -292,7 +293,7 @@ internal sealed class PostgresSelfConfigurator(
         // Replica identity governs WAL old-tuple content per physical relation, so a partitioned table
         // must be FULL on every leaf; the root's own setting does not propagate. pg_partition_tree is
         // empty for an ordinary table, which the relkind branch covers.
-        var physicalByRoot = new Dictionary<string, List<(string Schema, string Table, string ReplIdent)>>();
+        var physicalByRoot = new Dictionary<QualifiedTable, List<(QualifiedTable Table, string ReplIdent)>>();
         await using (var cmd = new NpgsqlCommand(
             """
             SELECT d.s, d.t, pn.nspname, pc.relname, pc.relreplident::text
@@ -314,19 +315,20 @@ internal sealed class PostgresSelfConfigurator(
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                var root = $"{reader.GetString(0)}.{reader.GetString(1)}";
+                var root = new QualifiedTable(reader.GetString(0), reader.GetString(1));
                 if (!physicalByRoot.TryGetValue(root, out var list))
                 {
                     physicalByRoot[root] = list = [];
                 }
-                list.Add((reader.GetString(2), reader.GetString(3), reader.GetString(4)));
+                list.Add((new(reader.GetString(2), reader.GetString(3)), reader.GetString(4)));
             }
         }
 
         foreach (var table in required)
         {
             // A table missing from the catalog surfaces from publication DDL as run-your-migrations.
-            if (!physicalByRoot.TryGetValue(table.QualifiedName, out var physical))
+            var root = new QualifiedTable(table.Schema, table.TableName);
+            if (!physicalByRoot.TryGetValue(root, out var physical))
             {
                 continue;
             }
@@ -338,10 +340,9 @@ internal sealed class PostgresSelfConfigurator(
                 continue;
             }
 
-            var isPartitioned = physical.Count > 1 ||
-                (physical[0].Schema, physical[0].Table) != (table.Schema, table.TableName);
+            var isPartitioned = physical.Count > 1 || physical[0].Table != root;
             var ddl = string.Join(" ", notFull.Select(p =>
-                $"ALTER TABLE {PgExec.QuoteTable(p.Schema, p.Table)} REPLICA IDENTITY FULL;"));
+                $"ALTER TABLE {PgExec.QuoteTable(p.Table.Schema, p.Table.Table)} REPLICA IDENTITY FULL;"));
 
             if (!table.RequiresFullReplicaIdentity)
             {
@@ -363,7 +364,7 @@ internal sealed class PostgresSelfConfigurator(
             string message;
             if (isPartitioned)
             {
-                var leaves = string.Join(", ", notFull.Select(p => $"{p.Schema}.{p.Table}"));
+                var leaves = string.Join(", ", notFull.Select(p => p.Table.QualifiedName));
                 message = strict
                     ? $"Table {table.QualifiedName} requires REPLICA IDENTITY FULL {reason}, but " +
                       $"partition(s) {leaves} are not FULL (identity is per leaf and does not propagate " +
@@ -392,10 +393,10 @@ internal sealed class PostgresSelfConfigurator(
 
     private static string FanoutIdentityWarning(
         CapturedTable table, IReadOnlyList<string> lookupColumns,
-        List<(string Schema, string Table, string ReplIdent)> notFull, bool isPartitioned, string ddl)
+        List<(QualifiedTable Table, string ReplIdent)> notFull, bool isPartitioned, string ddl)
     {
         var state = isPartitioned
-            ? $"has partition(s) {string.Join(", ", notFull.Select(p => $"{p.Schema}.{p.Table}"))} without REPLICA IDENTITY FULL"
+            ? $"has partition(s) {string.Join(", ", notFull.Select(p => p.Table.QualifiedName))} without REPLICA IDENTITY FULL"
             : $"has REPLICA IDENTITY '{notFull[0].ReplIdent}'";
         return
             $"Table {table.QualifiedName} {state}, but a DependsOn fan-out reads its column(s) " +

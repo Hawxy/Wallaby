@@ -39,7 +39,7 @@ public class PartitionedTablesTests(TestModelPostgresFixture pg)
             {
                 SlotName = names.Slot,
                 PublicationName = names.Publication,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products")])],
             },
             NullLogger.Instance);
 

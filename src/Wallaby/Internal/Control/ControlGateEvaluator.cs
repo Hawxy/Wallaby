@@ -28,26 +28,28 @@ internal static class ControlGateEvaluator
         PostgresControlStore store, bool suspendedFlag, string? suspensionReason, ILogger logger, CancellationToken ct)
     {
         var row = await store.ReadAsync(ct);
-        var state = row?.State ?? ControlContract.StateRunning;
 
         if (suspendedFlag)
         {
-            if (state == ControlContract.StateRunning)
+            if (row is null or { IsRunning: true })
             {
                 await store.RequestConfigurationSuspendAsync(suspensionReason, ct);
                 logger.ConfigurationSuspendAsserted();
                 row = await store.ReadAsync(ct);
-                state = row?.State ?? ControlContract.StateSuspendRequested;
+                if (row is null)
+                {
+                    // The request above landed, so a missing row must not read as running.
+                    return (ControlGateAction.Finalize, null);
+                }
             }
-            else if (row?.Origin == ControlContract.OriginConfiguration)
+            else if (row.Origin == ControlContract.OriginConfiguration)
             {
                 // The gate re-runs on every idle pass, so this keeps the assertion fresh for as long as
                 // any flag-carrying node is alive, holding off flag-less nodes' auto-resume.
                 await store.HeartbeatConfigurationAssertionAsync(ct);
             }
         }
-        else if (row is not null && state != ControlContract.StateRunning &&
-                 row.Origin == ControlContract.OriginConfiguration)
+        else if (row is { IsRunning: false, Origin: ControlContract.OriginConfiguration })
         {
             // Deployed without the flag: the flag-driven suspension has served its purpose (the upgrade
             // window); resume and proceed. A concurrent re-suspend is caught by the session's own checks.
@@ -61,14 +63,13 @@ internal static class ControlGateEvaluator
             // flag-carrying node is still asserting the suspension and the grace hasn't elapsed.
             // Keep honoring the state; the caller's idle loop re-runs this gate until the resume lands.
             row = await store.ReadAsync(ct);
-            state = row?.State ?? ControlContract.StateRunning;
-            if (state != ControlContract.StateRunning)
+            if (row is { IsRunning: false })
             {
                 logger.AutoResumeWaitingOutGrace();
             }
         }
 
-        return state switch
+        return row?.State switch
         {
             ControlContract.StateSuspendRequested => (ControlGateAction.Finalize, row),
             ControlContract.StateSuspended => (ControlGateAction.Idle, row),
