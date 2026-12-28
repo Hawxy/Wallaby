@@ -17,13 +17,13 @@ public class DependentChangeResolverTests
     public async Task A_wide_lookup_set_is_offloaded_in_bounded_chunk_jobs()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 4);
         var chunks = new List<ScopedFanoutSpec>();
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildModel(), (spec, _) => { chunks.Add(spec); return Task.CompletedTask; },
+            instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 4);
 
         var results = await resolver.ResolveFirstPagesAsync(
-            DistinctLookupChanges(10), pageSize: 100,
-            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+            DistinctLookupChanges(10), pageSize: 100, CancellationToken.None);
 
         // 10 distinct keys with chunkSize 4: two full chunks mid-consumption plus the final partial one.
         chunks.Select(c => c.LookupValues.Count).ShouldBe([4, 4, 2]);
@@ -43,11 +43,9 @@ public class DependentChangeResolverTests
         var runs = new List<List<string>>();
         for (var run = 0; run < 2; run++)
         {
-            var resolver = new DependentChangeResolver(
-                dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 3);
             var hashes = new List<string>();
-            await resolver.ResolveFirstPagesAsync(
-                DistinctLookupChanges(8), pageSize: 100,
+            var resolver = new DependentChangeResolver(
+                dataSource, BuildModel(),
                 (spec, _) =>
                 {
                     hashes.Add(PostgresFanoutQueueStore.Hash(
@@ -56,7 +54,9 @@ public class DependentChangeResolverTests
                         PostgresFanoutQueueStore.CanonicalValuesJson(spec.LookupValues)));
                     return Task.CompletedTask;
                 },
-                CancellationToken.None);
+                instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 3);
+            await resolver.ResolveFirstPagesAsync(
+                DistinctLookupChanges(8), pageSize: 100, CancellationToken.None);
             runs.Add(hashes);
         }
 
@@ -68,15 +68,15 @@ public class DependentChangeResolverTests
     public async Task Repeated_keys_dedupe_across_chunks()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 4);
         var chunks = new List<ScopedFanoutSpec>();
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildModel(), (spec, _) => { chunks.Add(spec); return Task.CompletedTask; },
+            instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 4);
 
         // 21 changes cycling 6 distinct keys; the Seen set spans chunks (it clears only at its own
         // bound), so every chunk carries new keys only.
         var results = await resolver.ResolveFirstPagesAsync(
-            CyclingLookupChanges(count: 21, distinct: 6), pageSize: 100,
-            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+            CyclingLookupChanges(count: 21, distinct: 6), pageSize: 100, CancellationToken.None);
 
         chunks.Select(c => c.LookupValues.Count).ShouldBe([4, 2]);
         chunks.SelectMany(c => c.LookupValues).Select(t => t[0]).ShouldBe(
@@ -88,13 +88,13 @@ public class DependentChangeResolverTests
     public async Task A_lookup_set_past_the_valve_degrades_to_a_whole_table_rebackfill()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 5, chunkSize: 2);
         var chunks = new List<ScopedFanoutSpec>();
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildModel(), (spec, _) => { chunks.Add(spec); return Task.CompletedTask; },
+            instrumentation: null, maxKeysPerTransaction: 5, chunkSize: 2);
 
         var results = await resolver.ResolveFirstPagesAsync(
-            DistinctLookupChanges(10), pageSize: 100,
-            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+            DistinctLookupChanges(10), pageSize: 100, CancellationToken.None);
 
         var result = results.ShouldHaveSingleItem();
         result.RebackfillTable.ShouldNotBeNull();
@@ -106,32 +106,18 @@ public class DependentChangeResolverTests
     }
 
     [Test]
-    public async Task Without_a_queue_the_valve_still_degrades_to_a_whole_table_rebackfill()
-    {
-        await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 3, chunkSize: 2);
-
-        // No enqueue callback: chunking is off, so only the valve bounds the set.
-        var results = await resolver.ResolveFirstPagesAsync(
-            DistinctLookupChanges(10), pageSize: 100, enqueueTail: null, CancellationToken.None);
-
-        results.ShouldHaveSingleItem().RebackfillTable.ShouldNotBeNull();
-    }
-
-    [Test]
     public async Task An_update_repointing_the_lookup_fans_out_to_both_values()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 2);
         var chunks = new List<ScopedFanoutSpec>();
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildModel(), (spec, _) => { chunks.Add(spec); return Task.CompletedTask; },
+            instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 2);
 
         // One change whose old tuple carries a different lookup value: both scopes need refreshing
         // (the rows the lookup left behind would otherwise keep a stale copy).
         var results = await resolver.ResolveFirstPagesAsync(
-            Changes(CategoryChange(id: 1, oldId: 2)), pageSize: 100,
-            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+            Changes(CategoryChange(id: 1, oldId: 2)), pageSize: 100, CancellationToken.None);
 
         chunks.ShouldHaveSingleItem().LookupValues.Select(t => t[0]).ShouldBe([1, 2], ignoreOrder: true);
         results.ShouldBeEmpty();
@@ -141,13 +127,13 @@ public class DependentChangeResolverTests
     public async Task An_update_with_an_unchanged_old_lookup_counts_the_key_once()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 1);
         var chunks = new List<ScopedFanoutSpec>();
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildModel(), (spec, _) => { chunks.Add(spec); return Task.CompletedTask; },
+            instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 1);
 
         await resolver.ResolveFirstPagesAsync(
-            Changes(CategoryChange(id: 7, oldId: 7)), pageSize: 100,
-            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+            Changes(CategoryChange(id: 7, oldId: 7)), pageSize: 100, CancellationToken.None);
 
         chunks.ShouldHaveSingleItem().LookupValues.ShouldHaveSingleItem()[0].ShouldBe(7);
     }
@@ -158,12 +144,12 @@ public class DependentChangeResolverTests
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
         var collector = new FakeLogCollector();
         var resolver = new DependentChangeResolver(
-            dataSource, BuildModel(), instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 1,
+            dataSource, BuildModel(), (_, _) => Task.CompletedTask,
+            instrumentation: null, maxKeysPerTransaction: 1_000_000, chunkSize: 1,
             logger: new FakeLogger(collector));
 
         await resolver.ResolveFirstPagesAsync(
-            Changes(CategoryChange(id: 1), CategoryChange(id: 2)), pageSize: 100,
-            (_, _) => Task.CompletedTask, CancellationToken.None);
+            Changes(CategoryChange(id: 1), CategoryChange(id: 2)), pageSize: 100, CancellationToken.None);
 
         var record = collector.GetSnapshot().ShouldHaveSingleItem();
         record.Level.ShouldBe(LogLevel.Debug);
@@ -175,7 +161,7 @@ public class DependentChangeResolverTests
     public async Task A_path_start_table_is_a_fanout_source()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(dataSource, BuildPathModel());
+        var resolver = new DependentChangeResolver(dataSource, BuildPathModel(), (_, _) => Task.CompletedTask);
 
         resolver.HasBindingFor("public", "products").ShouldBeTrue();
         // A hop is only queried by this path; it is no source without a binding of its own.
@@ -186,14 +172,14 @@ public class DependentChangeResolverTests
     public async Task A_path_whose_start_keys_pass_the_valve_degrades_to_a_whole_table_rebackfill()
     {
         await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
-        var resolver = new DependentChangeResolver(
-            dataSource, BuildPathModel(), instrumentation: null, maxKeysPerTransaction: 3, chunkSize: 100);
         var chunks = new List<ScopedFanoutSpec>();
+        var resolver = new DependentChangeResolver(
+            dataSource, BuildPathModel(), (spec, _) => { chunks.Add(spec); return Task.CompletedTask; },
+            instrumentation: null, maxKeysPerTransaction: 3, chunkSize: 100);
 
         // The valve trips before a chunk of start keys fills, so no hop is ever read.
         var results = await resolver.ResolveFirstPagesAsync(
-            Changes([.. Enumerable.Range(0, 5).Select(ProductChange)]), pageSize: 100,
-            (spec, _) => { chunks.Add(spec); return Task.CompletedTask; }, CancellationToken.None);
+            Changes([.. Enumerable.Range(0, 5).Select(ProductChange)]), pageSize: 100, CancellationToken.None);
 
         var result = results.ShouldHaveSingleItem();
         result.RebackfillTable.ShouldNotBeNull();

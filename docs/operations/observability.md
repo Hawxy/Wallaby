@@ -72,7 +72,7 @@ The activity source `Wallaby` emits one span per unit of work:
 | `sink.deliver` | Producer | `wallaby.sink`, `wallaby.destination`, `wallaby.batch.size` (retries recorded as span events; status `Error` on terminal failure) |
 | `backfill` | Internal | `wallaby.table`, `wallaby.backfill.kind` (`table`/`fanout`), `wallaby.fanout.keys` (fanout only), `wallaby.backfill.rows` (one root span per backfill run; a `fanout` run carries a span link to the transaction that enqueued it, when that trigger was traced; status `Error` on fault) |
 | `backfill.chunk` | Internal | `wallaby.table`, `wallaby.chunk.size` (span link to the `backfill` span of the run that produced the chunk) |
-| `ack` | Internal | `wallaby.slot`, `wallaby.txn.lsn.end` |
+| `ack` | Internal | `wallaby.slot`, `wallaby.txn.lsn.end`, `wallaby.batch.txn_count` |
 | `leader.bootstrap` | Internal | `wallaby.slot` (one per leadership term: self-config, slot-gap repair, and sink initialization before streaming; status `Error` on fault) |
 | `selfconfig` | Internal | `wallaby.slot`; server validation and publication/slot/state-schema setup (child of `leader.bootstrap` when hosted); status `Error` on fault |
 | `slot.repair` | Internal | child of `leader.bootstrap`: slot-loss gap detection (and re-backfill marking when one is found) |

@@ -165,8 +165,7 @@ internal sealed class SinkDispatcher
         }
         catch (Exception ex) when (ex is SinkRetryableException or SinkDeliveryException)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.AddException(ex);
+            activity.Fail(ex);
             throw;
         }
     }

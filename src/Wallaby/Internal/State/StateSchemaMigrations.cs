@@ -218,8 +218,19 @@ internal static class StateSchemaMigrations
         ALTER TABLE wallaby.backfill_state ADD COLUMN IF NOT EXISTS completed_targets text[];
         """;
 
+    /// <summary>
+    /// Whether a registered slot is being recreated: set before the old slot is dropped or the new one
+    /// created, cleared once the changes missed in between are repaired, so a crash in between is detected.
+    /// Alongside it, the backfill version of each sink destination a table's last run started with.
+    /// </summary>
+    private const string RecreatedSlotsAndTargetVersions = """
+        ALTER TABLE wallaby.slot_registry ADD COLUMN IF NOT EXISTS recreate_pending boolean NOT NULL DEFAULT false;
+        ALTER TABLE wallaby.backfill_state ADD COLUMN IF NOT EXISTS target_versions jsonb;
+        """;
+
     public static readonly IReadOnlyList<(int Version, string Ddl)> Steps =
         [(1, Baseline), (2, FanoutRetryState), (3, ControlAssertionHeartbeat), (4, ControlResumePurgeFlag),
          (5, RegistryPublicationOwnership), (6, ControlPublicationWidening), (7, BackfillRetryState),
-         (8, CheckpointIntoRegistry), (9, FanoutTraceparent), (10, BackfillProgress), (11, BackfillTargets)];
+         (8, CheckpointIntoRegistry), (9, FanoutTraceparent), (10, BackfillProgress), (11, BackfillTargets),
+         (12, RecreatedSlotsAndTargetVersions)];
 }

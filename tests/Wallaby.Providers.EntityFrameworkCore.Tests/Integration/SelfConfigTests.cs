@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Testcontainers.PostgreSql;
+using Wallaby.Client.Internal;
 using Wallaby.DependencyInjection;
 using Wallaby.Providers.EntityFrameworkCore.Internal;
 using Wallaby.Internal;
@@ -114,7 +115,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
                 PublicationName = names.Publication,
                 ExternalSlots =
                 [
-                    new ExternalSlotSpec(extSlot, extPub, [("public", "products"), ("public", "customers")]),
+                    new ExternalSlotSpec(extSlot, extPub, [new("public", "products"), new("public", "customers")]),
                 ],
             },
             NullLogger.Instance);
@@ -164,7 +165,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             {
                 SlotName = primarySlot,
                 PublicationName = primaryPub,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products"), ("public", "customers")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products"), new("public", "customers")])],
             },
             NullLogger.Instance);
 
@@ -249,7 +250,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         names.TrackExternal(extSlot, extPub);
         var model = BuildTestModel();
 
-        PostgresSelfConfigurator Make(params (string Schema, string Table)[] tables) => new(
+        PostgresSelfConfigurator Make(params QualifiedTable[] tables) => new(
             pg.DataSource,
             new SelfConfigOptions
             {
@@ -259,13 +260,13 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             },
             NullLogger.Instance);
 
-        var first = await Make(("public", "products"), ("public", "customers"))
+        var first = await Make(new("public", "products"), new("public", "customers"))
             .EnsureConfiguredAsync(model, CancellationToken.None);
         first.ExternalSlots[0].SlotCreated.ShouldBeTrue();
         first.ExternalSlots[0].PublicationCreated.ShouldBeTrue();
 
         // Re-run with a changed table set: 'customers' dropped, 'categories' added; slot/pub reused.
-        var second = await Make(("public", "products"), ("public", "categories"))
+        var second = await Make(new("public", "products"), new("public", "categories"))
             .EnsureConfiguredAsync(model, CancellationToken.None);
         second.ExternalSlots[0].SlotCreated.ShouldBeFalse();
         second.ExternalSlots[0].PublicationCreated.ShouldBeFalse();
@@ -312,7 +313,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             {
                 SlotName = names.Slot,
                 PublicationName = names.Publication,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products")])],
             },
             NullLogger.Instance);
 
@@ -351,7 +352,7 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
             {
                 SlotName = names.Slot,
                 PublicationName = names.Publication,
-                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [("public", "products")])],
+                ExternalSlots = [new ExternalSlotSpec(extSlot, extPub, [new("public", "products")])],
             },
             NullLogger.Instance);
 
@@ -411,5 +412,41 @@ public class SelfConfigTests(TestModelPostgresFixture pg)
         await conn.OpenAsync();
         (await PgExec.ScalarStringAsync(conn, "SHOW wal_level", default)).ShouldBe("replica");
         (await PgExec.ScalarStringAsync(conn, "SHOW effective_wal_level", default)).ShouldBe("logical");
+    }
+
+    [Test]
+    public async Task Rejects_a_slot_that_belongs_to_another_database()
+    {
+        await using var names = ReplicationScope.Unique(pg.ConnectionString);
+        var other = names.Named("other_db");
+        await PgExec.ExecuteAsync(pg.DataSource, $"CREATE DATABASE {PgExec.QuoteIdentifier(other)}", default);
+        await using var otherDb = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(pg.ConnectionString)
+        {
+            Database = other, Pooling = false,
+        });
+        try
+        {
+            await PgExec.ExecuteAsync(
+                otherDb, "SELECT pg_create_logical_replication_slot(@s, 'pgoutput')", default, ("s", names.Slot));
+
+            var ex = await Should.ThrowAsync<WallabyConfigurationException>(
+                () => CreateConfigurator(names.Slot, names.Publication)
+                    .EnsureConfiguredAsync(BuildTestModel(), CancellationToken.None));
+            ex.Message.ShouldContain(other);
+
+            // A suspension drops what this list reports as present, so the other database's slot must not be.
+            await PgExec.ExecuteAsync(
+                pg.DataSource, "INSERT INTO wallaby.slot_registry (slot_name, publication) VALUES (@s, @p)", default,
+                ("s", names.Slot), ("p", names.Publication));
+            (await ControlOperations.ListManagedSlotsAsync(pg.DataSource, default))
+                .Single(s => s.SlotName == names.Slot).ExistsOnServer.ShouldBeFalse();
+        }
+        finally
+        {
+            await PgExec.ExecuteAsync(
+                pg.DataSource, "DELETE FROM wallaby.slot_registry WHERE slot_name = @s", default, ("s", names.Slot));
+            await PgExec.ExecuteAsync(otherDb, "SELECT pg_drop_replication_slot(@s)", default, ("s", names.Slot));
+            await PgExec.ExecuteAsync(pg.DataSource, $"DROP DATABASE {PgExec.QuoteIdentifier(other)}", default);
+        }
     }
 }

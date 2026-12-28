@@ -188,15 +188,32 @@ public sealed class WallabyInstrumentation : IDisposable
 
     // ---- spans ----
 
-    /// <summary>Root span for one solo-dispatched transaction, carrying its batch, lag, and marker attributes.</summary>
+    /// <summary>
+    /// Root span for one dispatched batch, carrying its size and lag. A solo transaction also carries its
+    /// marker attributes.
+    /// </summary>
     internal Activity? StartTransaction(
-        string slot, CommittedTransaction transaction, BatchFlushReason flushReason, double lagSeconds)
+        string slot, IReadOnlyList<CommittedTransaction> batch, BatchFlushReason flushReason, double lagSeconds)
     {
-        var activity = StartTransactionCore(
-            slot, txnCount: 1, flushReason, transaction.CommitLsn, transaction.EndLsn, lagSeconds);
+        var activity = _activitySource.StartActivity(TransactionActivity, ActivityKind.Consumer);
         if (activity is null)
         {
             return null;
+        }
+
+        activity.SetTag(SlotTag, slot);
+        activity.SetTag(BatchTxnCountTag, batch.Count);
+        activity.SetTag(BatchFlushReasonTag, FlushReasonString(flushReason));
+        activity.SetTag(TxnCommitLsnTag, (long)batch[0].CommitLsn);
+        activity.SetTag(TxnEndLsnTag, (long)batch[^1].EndLsn);
+        if (lagSeconds >= 0)
+        {
+            activity.SetTag(IngestionLagTag, lagSeconds);
+        }
+        if (batch is not [var transaction])
+        {
+            activity.SetTag(TxnSizeTag, batch.Sum(t => t.Changes.Count));
+            return activity;
         }
 
         activity.SetTag(TxnStreamedTag, transaction.IsStreamed);
@@ -224,38 +241,6 @@ public sealed class WallabyInstrumentation : IDisposable
         if (transaction.TruncatedTables.Count > 0)
         {
             activity.SetTag(TruncateTag, string.Join(",", transaction.TruncatedTables));
-        }
-        return activity;
-    }
-
-    /// <summary>Root span for one coalesced batch of small transactions.</summary>
-    internal Activity? StartTransaction(
-        string slot, IReadOnlyList<CommittedTransaction> batch, int totalChanges,
-        BatchFlushReason flushReason, double lagSeconds)
-    {
-        var activity = StartTransactionCore(
-            slot, batch.Count, flushReason, batch[0].CommitLsn, batch[^1].EndLsn, lagSeconds);
-        activity?.SetTag(TxnSizeTag, totalChanges);
-        return activity;
-    }
-
-    private Activity? StartTransactionCore(
-        string slot, int txnCount, BatchFlushReason flushReason, ulong commitLsn, ulong endLsn, double lagSeconds)
-    {
-        var activity = _activitySource.StartActivity(TransactionActivity, ActivityKind.Consumer);
-        if (activity is null)
-        {
-            return null;
-        }
-
-        activity.SetTag(SlotTag, slot);
-        activity.SetTag(BatchTxnCountTag, txnCount);
-        activity.SetTag(BatchFlushReasonTag, FlushReasonString(flushReason));
-        activity.SetTag(TxnCommitLsnTag, (long)commitLsn);
-        activity.SetTag(TxnEndLsnTag, (long)endLsn);
-        if (lagSeconds >= 0)
-        {
-            activity.SetTag(IngestionLagTag, lagSeconds);
         }
         return activity;
     }
@@ -295,7 +280,7 @@ public sealed class WallabyInstrumentation : IDisposable
         links: backfillRun == default ? null : [new ActivityLink(backfillRun)]);
 
     /// <summary>Ack span covering the server acknowledgement and checkpoint write; a batch ack also carries its transaction count.</summary>
-    internal Activity? StartAck(string slot, ulong endLsn, int? txnCount = null)
+    internal Activity? StartAck(string slot, ulong endLsn, int txnCount)
     {
         var activity = _activitySource.StartActivity(AckActivity);
         if (activity is null)
@@ -305,10 +290,7 @@ public sealed class WallabyInstrumentation : IDisposable
 
         activity.SetTag(SlotTag, slot);
         activity.SetTag(TxnEndLsnTag, (long)endLsn);
-        if (txnCount is not null)
-        {
-            activity.SetTag(BatchTxnCountTag, txnCount);
-        }
+        activity.SetTag(BatchTxnCountTag, txnCount);
         return activity;
     }
 

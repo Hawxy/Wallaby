@@ -22,13 +22,14 @@ namespace Wallaby.Internal.Pipeline;
 /// </summary>
 internal sealed class ChangeEventFactory(
     IRowMaterializer materializer,
+    WallabyModel model,
     IRowReselector? reselector = null,
     ILogger? logger = null,
     WallabyInstrumentation? instrumentation = null)
 {
     // A table healing steadily would otherwise warn per change; the first heal per table logs
     // immediately, later ones roll up into at most one line per table per interval. Only the pipeline
-    // loop calls CreateAsync, so the dictionary needs no synchronization.
+    // loop creates events, so the dictionary needs no synchronization.
     private static readonly TimeSpan HealLogInterval = TimeSpan.FromSeconds(30);
 
     private readonly ILogger _logger = logger ?? NullLogger.Instance;
@@ -39,6 +40,53 @@ internal sealed class ChangeEventFactory(
     {
         public long Suppressed;
         public long LastLoggedAt;
+    }
+
+    /// <summary>
+    /// Add the events of a live change. An update that changed the primary key is two: the delete of the old
+    /// key, then the update under the new one.
+    /// </summary>
+    public async ValueTask AppendAsync(RawChange change, List<ChangeEvent> events, CancellationToken ct)
+    {
+        var replaced = ReplacedRow(change, out var keyChanged);
+        if (keyChanged && Compose(replaced!, Materialize(replaced!)) is { } oldKey)
+        {
+            // Added even when the new row turns out to be gone: only this change names the old key.
+            events.Add(oldKey with { IsReplacedRow = true });
+        }
+
+        if (await CreateAsync(change, ct) is { } current)
+        {
+            if (replaced is not null && !keyChanged)
+            {
+                current.ReplacedRow = new Lazy<ChangeEvent?>(() => Compose(replaced, Materialize(replaced)));
+            }
+            events.Add(current);
+        }
+    }
+
+    // The old row of an update as a delete, or null when the wire did not carry its key: REPLICA IDENTITY
+    // DEFAULT sends the old key only when it changed, FULL always sends the whole row.
+    private RawChange? ReplacedRow(RawChange change, out bool keyChanged)
+    {
+        keyChanged = false;
+        if (change is not { Action: ChangeAction.Update, OldValues: { Count: > 0 } oldValues }
+            || model.FindByRelation(change.Schema, change.TableName) is not { } table)
+        {
+            return null;
+        }
+
+        foreach (var column in table.PrimaryKey)
+        {
+            if (oldValues.Find(column.ColumnName) is not { IsUnchangedToast: false, Value: { } oldValue })
+            {
+                keyChanged = false;
+                return null;
+            }
+            keyChanged |= change.NewValues.Find(column.ColumnName) is { IsUnchangedToast: false } current
+                && !DocumentKey.ValueEquals(oldValue, current.Value);
+        }
+        return change with { Action = ChangeAction.Delete, NewValues = [] };
     }
 
     public async ValueTask<ChangeEvent?> CreateAsync(RawChange change, CancellationToken ct)

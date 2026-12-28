@@ -34,6 +34,7 @@ internal sealed record ScopedFanoutSpec(
 /// <paramref name="Attempts"/> counts the failed runs so far and drives the job's retry backoff.
 /// <paramref name="Traceparent"/> is the trigger's W3C trace context (null when tracing was off), letting
 /// the scoped backfill's span link back to the transaction that enqueued the job.
+/// <paramref name="RequestedAt"/> is when the job was last triggered; a claim is only valid while it is unchanged.
 /// </summary>
 internal sealed record FanoutJobRow(
     string TableQualified,
@@ -44,4 +45,5 @@ internal sealed record FanoutJobRow(
     string? CursorJson,
     long RowsCopied,
     int Attempts = 0,
-    string? Traceparent = null);
+    string? Traceparent = null,
+    DateTime RequestedAt = default);

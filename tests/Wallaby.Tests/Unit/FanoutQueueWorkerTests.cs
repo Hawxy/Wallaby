@@ -20,13 +20,15 @@ public class FanoutQueueWorkerTests
         public int Deferred { get; private set; }
         public int Completed { get; private set; }
         public List<string> Failed { get; } = [];
+        public int RefusedClaims { get; set; }
 
         public Task EnqueueAsync(ScopedFanoutSpec spec, CancellationToken ct) => Task.CompletedTask;
         public Task<FanoutJobRow?> GetNextDueAsync(CancellationToken ct)
             => Task.FromResult(_due.Count > 0 ? _due.Dequeue() : null);
         public Task<long> CountDueAsync(CancellationToken ct) => Task.FromResult((long)_due.Count);
         public Task<int> MaxAttemptsAsync(CancellationToken ct) => Task.FromResult(0);
-        public Task MarkInProgressAsync(string t, string h, string? c, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> MarkInProgressAsync(FanoutJobRow job, string? c, CancellationToken ct)
+            => Task.FromResult(RefusedClaims-- <= 0);
         public Task SaveProgressAsync(string t, string h, string? c, long r, CancellationToken ct) => Task.CompletedTask;
         public Task CompleteAsync(string t, string h, CancellationToken ct) { Completed++; return Task.CompletedTask; }
         public Task DeferAsync(string t, string h, TimeSpan d, CancellationToken ct) { Deferred++; return Task.CompletedTask; }
@@ -45,7 +47,8 @@ public class FanoutQueueWorkerTests
     private sealed class FakeBackfillStore : IBackfillStateStore
     {
         public Task<BackfillState?> GetAsync(string t, CancellationToken ct) => Task.FromResult<BackfillState?>(null);
-        public Task SaveAsync(BackfillState state, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> TryStartAsync(BackfillState state, BackfillState? expected, CancellationToken ct)
+            => Task.FromResult(true);
         public Task SaveProgressAsync(string t, BackfillStatus s, string? c, long r, CancellationToken ct)
             => Task.CompletedTask;
         public Task RequestAsync(string t, bool purge, CancellationToken ct) => Task.CompletedTask;
@@ -58,7 +61,8 @@ public class FanoutQueueWorkerTests
         public Task<int> MaxAttemptsAsync(CancellationToken ct) => Task.FromResult(0);
         public Task<IReadOnlyList<BackfillState>> ListAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<BackfillState>>([]);
-        public Task SetTargetsAsync(string t, IReadOnlyCollection<string> targets, CancellationToken ct)
+        public Task SetTargetsAsync(
+            string t, IReadOnlyCollection<string> targets, IReadOnlyDictionary<string, string?>? versions, CancellationToken ct)
             => Task.CompletedTask;
         public INotifySubscription Subscribe() => new NoOpSubscription();
     }
@@ -164,10 +168,10 @@ public class FanoutQueueWorkerTests
         public int Completed { get; private set; }
         public List<string> Failed { get; } = [];
 
-        public Task MarkInProgressAsync(string t, string h, string? c, CancellationToken ct)
+        public Task<bool> MarkInProgressAsync(FanoutJobRow job, string? c, CancellationToken ct)
         {
             cts.Cancel();
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
 
         public Task EnqueueAsync(ScopedFanoutSpec spec, CancellationToken ct) => Task.CompletedTask;
@@ -247,7 +251,7 @@ public class FanoutQueueWorkerTests
 
         public Task<long> CountDueAsync(CancellationToken ct) => Task.FromResult(0L);
         public Task EnqueueAsync(ScopedFanoutSpec spec, CancellationToken ct) => Task.CompletedTask;
-        public Task MarkInProgressAsync(string t, string h, string? c, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> MarkInProgressAsync(FanoutJobRow job, string? c, CancellationToken ct) => Task.FromResult(true);
         public Task SaveProgressAsync(string t, string h, string? c, long r, CancellationToken ct) => Task.CompletedTask;
         public Task CompleteAsync(string t, string h, CancellationToken ct) => Task.CompletedTask;
         public Task DeferAsync(string t, string h, TimeSpan d, CancellationToken ct) => Task.CompletedTask;
@@ -277,7 +281,7 @@ public class FanoutQueueWorkerTests
         public INotifySubscription Subscribe() => new StoppingSubscription(onIdle);
 
         public Task EnqueueAsync(ScopedFanoutSpec spec, CancellationToken ct) => Task.CompletedTask;
-        public Task MarkInProgressAsync(string t, string h, string? c, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> MarkInProgressAsync(FanoutJobRow job, string? c, CancellationToken ct) => Task.FromResult(true);
         public Task SaveProgressAsync(string t, string h, string? c, long r, CancellationToken ct) => Task.CompletedTask;
         public Task CompleteAsync(string t, string h, CancellationToken ct) => Task.CompletedTask;
         public Task DeferAsync(string t, string h, TimeSpan d, CancellationToken ct) => Task.CompletedTask;
@@ -331,5 +335,50 @@ public class FanoutQueueWorkerTests
         status.Current.ConsecutiveFanoutPassFailures.ShouldBe(0); // ...and the healthy pass reset it
         status.Current.ConsecutiveFanoutFailures.ShouldBe(0); // a pass failure never inflates the job streak
         status.Current.LastError.ShouldBe("InvalidOperationException: poison pass");
+    }
+
+    [Test]
+    public async Task A_job_re_armed_before_it_is_claimed_is_read_again()
+    {
+        // The first read is stale: neither the drop nor a run may act on it.
+        var stale = new FanoutJobRow("public.widgets", "hash1", FanoutJobStatus.InProgress, ["col"], "not json", null, 0);
+        var queue = new FakeQueue(stale, stale with { Status = FanoutJobStatus.Requested }) { RefusedClaims = 1 };
+
+        await using var dataSource = NpgsqlDataSource.Create("Host=localhost;Username=u;Password=p;Database=d");
+        var coordinator = new WatermarkBackfillCoordinator(dataSource, new FakeBackfillStore(), NullLogger.Instance);
+        var worker = new FanoutQueueWorker(
+            queue, coordinator, new WallabyModel([WidgetsTable()]), NullLogger.Instance, TimeSpan.FromSeconds(1));
+
+        await worker.DrainOnceAsync(CancellationToken.None);
+
+        queue.Completed.ShouldBe(1); // only the second, current read was acted on
+        queue.Failed.ShouldBeEmpty();
+    }
+
+    private readonly record struct WidgetId(Guid Value);
+
+    [Test]
+    public async Task A_lookup_on_a_converted_column_reads_its_stored_type()
+    {
+        var id = new CapturedColumn
+        {
+            PropertyName = "Id", ColumnName = "id", ClrType = typeof(WidgetId), ProviderClrType = typeof(Guid),
+        };
+        var table = new CapturedTable
+        {
+            EntityClrType = typeof(object), Schema = "public", TableName = "widgets", Columns = [id], PrimaryKey = [id],
+        };
+        var queue = new FakeQueue(new FanoutJobRow(
+            "public.widgets", "hash1", FanoutJobStatus.Requested, ["id"], $"[[\"{Guid.NewGuid()}\"]]", null, 0));
+
+        await using var dataSource = NpgsqlDataSource.Create(UnreachableConnectionString);
+        var coordinator = new WatermarkBackfillCoordinator(dataSource, new FakeBackfillStore(), NullLogger.Instance);
+        var worker = new FanoutQueueWorker(
+            queue, coordinator, new WallabyModel([table]), NullLogger.Instance, TimeSpan.FromSeconds(1));
+
+        await worker.DrainOnceAsync(CancellationToken.None);
+
+        queue.Completed.ShouldBe(0);     // not dropped as unreadable...
+        queue.Failed.Count.ShouldBe(1);  // ...it got as far as the unreachable database
     }
 }

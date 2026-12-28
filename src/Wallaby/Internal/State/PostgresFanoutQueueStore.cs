@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Data;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,6 +13,11 @@ namespace Wallaby.Internal.State;
 internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IFanoutQueueStore
 {
     private const string DueStatuses = "('Requested', 'InProgress')";
+
+    // Every column Map reads.
+    private const string Columns =
+        "table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, " +
+        "attempts, traceparent, requested_at";
 
     public async Task EnqueueAsync(ScopedFanoutSpec spec, CancellationToken ct)
     {
@@ -60,7 +66,7 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand(
             $"""
-            SELECT table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, attempts, traceparent
+            SELECT {Columns}
             FROM wallaby.fanout_queue
             WHERE status IN {DueStatuses} AND next_attempt_at <= now()
             ORDER BY next_attempt_at, requested_at
@@ -88,16 +94,17 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
             connection, "SELECT coalesce(max(attempts), 0) FROM wallaby.fanout_queue", ct);
     }
 
-    public Task MarkInProgressAsync(string tableQualified, string lookupHash, string? startCursorJson, CancellationToken ct)
-        => PgExec.ExecuteAsync(
+    public async Task<bool> MarkInProgressAsync(FanoutJobRow job, string? startCursorJson, CancellationToken ct)
+        => await PgExec.ExecuteAsync(
             dataSource,
             """
             UPDATE wallaby.fanout_queue
             SET status = 'InProgress', cursor_json = @c::jsonb, updated_at = now()
-            WHERE table_qualified = @t AND lookup_hash = @h
+            WHERE table_qualified = @t AND lookup_hash = @h AND status = @s AND requested_at = @r
             """,
             ct,
-            ("t", tableQualified), ("h", lookupHash), ("c", (object?)startCursorJson ?? DBNull.Value));
+            ("t", job.TableQualified), ("h", job.LookupHash), ("s", job.Status.ToString()), ("r", job.RequestedAt),
+            ("c", startCursorJson)) > 0;
 
     public Task SaveProgressAsync(string tableQualified, string lookupHash, string? cursorJson, long rowsCopied, CancellationToken ct)
         => PgExec.ExecuteAsync(
@@ -150,7 +157,7 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = new NpgsqlCommand(
-            "SELECT table_qualified, lookup_hash, status, lookup_columns, lookup_values, cursor_json, rows_copied, attempts, traceparent FROM wallaby.fanout_queue",
+            $"SELECT {Columns} FROM wallaby.fanout_queue",
             connection);
 
         var results = new List<FanoutJobRow>();
@@ -164,15 +171,16 @@ internal sealed class PostgresFanoutQueueStore(NpgsqlDataSource dataSource) : IF
 
     private static FanoutJobRow Map(NpgsqlDataReader reader)
         => new(
-            reader.GetString(0),
-            reader.GetString(1),
-            Enum.Parse<FanoutJobStatus>(reader.GetString(2)),
-            reader.GetFieldValue<string[]>(3),
-            reader.GetString(4),
-            reader.IsDBNull(5) ? null : reader.GetString(5),
-            reader.GetInt64(6),
-            reader.GetInt32(7),
-            reader.IsDBNull(8) ? null : reader.GetString(8));
+            reader.GetString("table_qualified"),
+            reader.GetString("lookup_hash"),
+            Enum.Parse<FanoutJobStatus>(reader.GetString("status")),
+            reader.GetFieldValue<string[]>("lookup_columns"),
+            reader.GetString("lookup_values"),
+            reader.GetNullable<string>("cursor_json"),
+            reader.GetInt64("rows_copied"),
+            reader.GetInt32("attempts"),
+            reader.GetNullable<string>("traceparent"),
+            reader.GetDateTime("requested_at"));
 
     /// <summary>
     /// The canonical JSON for a lookup set: tuples sorted by their serialized form so the same logical

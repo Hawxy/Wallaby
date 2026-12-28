@@ -41,7 +41,7 @@
     <PackageVersion Include="Microsoft.Extensions.AI.Abstractions" Version="10.9.0" />
     <PackageVersion Include="Pgvector" Version="0.3.2" />
     <!-- Meilisearch sink package -->
-    <PackageVersion Include="Meilisearch" Version="0.21.0" />
+    <PackageVersion Include="Meilisearch" Version="0.20.0" />
     <!-- Kafka sink package -->
     <PackageVersion Include="Dekaf" Version="1.36.1" />
     <PackageVersion Include="Dekaf.Compression.Lz4" Version="1.36.1" />
@@ -57,6 +57,8 @@
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="17.0.0" />
     <PackageVersion Include="Aspire.Hosting.Dotnet" Version="17.0.0" />
     <PackageVersion Include="CommunityToolkit.Aspire.Hosting.Meilisearch" Version="17.0.0" />
+    <!-- Transitive pin: Aspire and Fallout request versions affected by GHSA-r5w3-c3gf-w53h. -->
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
     <!-- Sample / test infrastructure -->
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="$(NpgsqlEntityFrameworkCoreVersion)" />
     <!-- Trace demo and the Aspire sample worker -->

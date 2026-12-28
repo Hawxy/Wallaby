@@ -253,4 +253,33 @@ public class SpillCodecTests
         round.OldValues![1].IsUnchangedToast.ShouldBeTrue();
         round.OldValues![1].Value.ShouldBeNull();
     }
+
+    [Test]
+    public void An_empty_tsquery_round_trips()
+    {
+        var change = new RawChange
+        {
+            RelationId = 1, Schema = "public", TableName = "t", Action = ChangeAction.Insert,
+            NewValues = [new RawColumn { ColumnName = "q", Value = new NpgsqlTsQueryEmpty() }],
+        };
+
+        RoundTrip(change).NewValues[0].Value.ShouldBeOfType<NpgsqlTsQueryEmpty>();
+    }
+
+    private readonly record struct Opaque(int Value)
+    {
+        [System.Text.Json.Serialization.JsonIgnore] public int Value { get; init; } = Value;
+    }
+
+    [Test]
+    public void A_type_json_would_alter_fails_the_spill()
+    {
+        var change = new RawChange
+        {
+            RelationId = 1, Schema = "public", TableName = "t", Action = ChangeAction.Insert,
+            NewValues = [new RawColumn { ColumnName = "v", Value = new Opaque(7) }],
+        };
+
+        Should.Throw<NotSupportedException>(() => SpillCodec.Encode(change)).Message.ShouldContain(nameof(Opaque));
+    }
 }

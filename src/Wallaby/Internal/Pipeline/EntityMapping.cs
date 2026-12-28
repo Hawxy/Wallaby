@@ -38,6 +38,11 @@ internal sealed record EntityMapping
     public string DestinationTag
         => DestinationSelector is not null ? "(scoped)" : Destination ?? "(default)";
 
+    /// <summary>
+    /// Whether a row's document id or destination can change while its primary key stays the same.
+    /// </summary>
+    public bool HasMutableIdentity => DocumentIdSelector is not null || DestinationSelector is not null;
+
     public string GetDocumentId(ChangeEvent change)
         => DocumentIdSelector?.Invoke(change) ?? change.Key.ToString();
 

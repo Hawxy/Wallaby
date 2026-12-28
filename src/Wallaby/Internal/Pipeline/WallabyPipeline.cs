@@ -21,11 +21,10 @@ namespace Wallaby.Internal.Pipeline;
 /// at most <c>maxBatchSize</c> records so no sink/transform sees an unbounded batch.
 /// </para>
 /// <para>
-/// When a <see cref="WatermarkBackfillCoordinator"/> is supplied, the pipeline also recognizes the
-/// <c>wallaby.watermark.*</c> generic WAL messages that bracket backfill chunks: it records concurrent
-/// live-change keys between the watermarks and, at the high watermark, emits the chunk's surviving
-/// snapshot rows through the same routing/sink path (guaranteeing correct ordering relative to live
-/// changes).
+/// The pipeline also recognizes the <c>wallaby.watermark.*</c> generic WAL messages that bracket backfill
+/// chunks: it records concurrent live-change keys between the watermarks and, at the high watermark, emits
+/// the chunk's surviving snapshot rows through the same routing/sink path (guaranteeing correct ordering
+/// relative to live changes).
 /// </para>
 /// </summary>
 internal sealed class WallabyPipeline(
@@ -38,16 +37,13 @@ internal sealed class WallabyPipeline(
     ILogger logger,
     int maxBatchSize,
     TimeSpan keepaliveInterval,
-    WatermarkBackfillCoordinator? backfill = null,
-    DependentChangeResolver? dependentResolver = null,
-    IFanoutQueueStore? fanoutQueue = null,
-    WallabyInstrumentation? instrumentation = null,
-    WallabyStatus? status = null,
-    int maxTransactionsPerBatch = 1,
-    IBackfillStateStore? backfillStore = null)
+    int maxTransactionsPerBatch,
+    WatermarkBackfillCoordinator backfill,
+    IBackfillStateStore backfillStore,
+    DependentChangeResolver? dependentResolver,
+    WallabyInstrumentation instrumentation,
+    WallabyStatus status)
 {
-    private readonly WallabyInstrumentation _instr = instrumentation ?? WallabyInstrumentation.NoOp;
-
     // Written by the pipeline loop, read cross-thread (heartbeat emitter, test harness).
     private ulong _lastAcknowledgedLsn;
 
@@ -77,13 +73,11 @@ internal sealed class WallabyPipeline(
 
         while (await batcher.ReadBatchAsync() is { } batch)
         {
-            long processed;
+            int processed;
             keepalive.BeginTransaction();
             try
             {
-                processed = batch.Count == 1
-                    ? await ProcessTransactionAsync(batch[0], batcher.LastFlushReason, ct)
-                    : await ProcessBatchAsync(batch, batcher.LastFlushReason, ct);
+                processed = await ProcessBatchAsync(batch, batcher.LastFlushReason, ct);
             }
             finally
             {
@@ -120,83 +114,23 @@ internal sealed class WallabyPipeline(
         }
     }
 
-    // Process one committed transaction end-to-end: materialize, route, deliver, then acknowledge to the
-    // server and record the checkpoint. Returns the number of changes processed.
-    private async Task<int> ProcessTransactionAsync(
-        CommittedTransaction transaction, BatchFlushReason flushReason, CancellationToken ct)
-    {
-        var lagSeconds = transaction.CommitTimestamp is { } commitTs
-            ? Math.Max(0, (DateTimeOffset.UtcNow - commitTs).TotalSeconds)
-            : -1;
-
-        using var activity = _instr.StartTransaction(slotName, transaction, flushReason, lagSeconds);
-
-        // Warn before dispatch so the divergence is on record even if a sink faults below.
-        if (transaction.TruncatedTables.Count > 0)
-        {
-            logger.TruncateNotPropagated(string.Join(", ", transaction.TruncatedTables), slotName);
-        }
-
-        _instr.RecordIngestionLag(slotName, lagSeconds);
-
-        int processed;
-        try
-        {
-            // A streamed (large) transaction's changes live in the spill, not in memory; process them in
-            // bounded pages. A normal transaction keeps the in-memory path (and carries any backfill watermarks).
-            processed = transaction.IsStreamed
-                ? await ProcessStreamedAsync(transaction, ct)
-                : await ProcessInMemoryAsync(transaction, ct);
-
-            // A streamed transaction's size is only known once its spill has been read through.
-            if (transaction.IsStreamed)
-            {
-                activity?.SetTag(WallabyInstrumentation.TxnSizeTag, processed);
-            }
-
-            using (_instr.StartAck(slotName, transaction.EndLsn))
-            {
-                await stream.AcknowledgeAsync(transaction.EndLsn, ct);
-                Volatile.Write(ref _lastAcknowledgedLsn, transaction.EndLsn);
-                await checkpoints.SaveAsync(slotName, new Checkpoint(transaction.EndLsn, DateTimeOffset.UtcNow), ct);
-                status?.RecordProgress(transaction.EndLsn, lagSeconds, DateTimeOffset.UtcNow);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.AddException(ex);
-            logger.TransactionHalted(ex, slotName, transaction.EndLsn);
-            throw;
-        }
-
-        // The committed transaction (batch) is fully delivered to sinks and acknowledged to the server.
-        logger.BatchProcessed(slotName, processed, transaction.EndLsn);
-        return processed;
-    }
-
-    // Coalesced batch of small transactions: one delivery and one acknowledgement (at the last
-    // transaction's EndLsn) for the whole batch, changes concatenated in commit order. Boundary
-    // transactions (streamed, watermark-carrying) never reach here; the batcher keeps them solo. A
-    // failure acks nothing: the entire batch re-streams on the next leader session (at-least-once).
-    private async Task<long> ProcessBatchAsync(
+    // Process one batch of committed transactions end-to-end: one delivery, then one acknowledgement (at the
+    // last transaction's EndLsn) and checkpoint. A failure acks nothing: the entire batch re-streams on the
+    // next leader session (at-least-once). Returns the number of changes processed.
+    private async Task<int> ProcessBatchAsync(
         IReadOnlyList<CommittedTransaction> batch, BatchFlushReason flushReason, CancellationToken ct)
     {
-        var last = batch[^1];
+        // The delivery below handles these for a solo transaction only; one inside a larger batch would be
+        // silently dropped (and a backfill window would hang waiting on its high watermark).
+        Debug.Assert(batch.Count == 1 || batch.All(t => !t.IsStreamed && t.Watermarks.Count == 0),
+            "Boundary transactions must be solo batches.");
+
+        var endLsn = batch[^1].EndLsn;
         var lagSeconds = batch[0].CommitTimestamp is { } oldestTs
             ? Math.Max(0, (DateTimeOffset.UtcNow - oldestTs).TotalSeconds)
             : -1;
-        var totalChanges = 0;
-        foreach (var transaction in batch)
-        {
-            // This path has no watermark/spill handling; a boundary transaction reaching it would be
-            // silently dropped (and a backfill window would hang waiting on its high watermark).
-            Debug.Assert(!transaction.IsStreamed && transaction.Watermarks.Count == 0,
-                "Boundary transactions must be solo batches.");
-            totalChanges += transaction.Changes.Count;
-        }
 
-        using var activity = _instr.StartTransaction(slotName, batch, totalChanges, flushReason, lagSeconds);
+        using var activity = instrumentation.StartTransaction(slotName, batch, flushReason, lagSeconds);
 
         // Warn before dispatch so the divergence is on record even if a sink faults below.
         foreach (var transaction in batch)
@@ -207,103 +141,91 @@ internal sealed class WallabyPipeline(
             }
         }
 
-        _instr.RecordIngestionLag(slotName, lagSeconds);
+        instrumentation.RecordIngestionLag(slotName, lagSeconds);
 
+        int processed;
         try
         {
-            var appEvents = new List<ChangeEvent>(totalChanges);
-            var sawDependentChange = false;
-            foreach (var transaction in batch)
+            // A streamed (large) transaction's changes live in the spill, not in memory; process them in
+            // bounded pages.
+            if (batch[0].IsStreamed)
             {
-                sawDependentChange |= await MaterializeIntoAsync(appEvents, transaction.Changes, ct);
+                processed = await ProcessStreamedAsync(batch[0], ct);
+                // Its size is only known once its spill has been read through.
+                activity?.SetTag(WallabyInstrumentation.TxnSizeTag, processed);
+            }
+            else
+            {
+                processed = await ProcessInMemoryAsync(batch, ct);
             }
 
-            foreach (var ev in appEvents)
+            using (instrumentation.StartAck(slotName, endLsn, batch.Count))
             {
-                _instr.RecordChange(slotName, ev.Action, backfill: false);
-            }
-
-            if (backfill is not null)
-            {
-                RecordLiveKeys(appEvents);
-            }
-
-            await DispatchChunkedAsync(appEvents, WallabyInstrumentation.SourceLive, ct);
-
-            // Dependent fan-out once over the whole batch, with a batch-wide live-key index: a primary
-            // key changed live anywhere in the batch suppresses its synthetic re-emit (live wins).
-            if (sawDependentChange)
-            {
-                await ResolveAndDispatchFanoutAsync(ToAsync(batch, ct), BuildLiveKeyIndex(appEvents), ct);
-            }
-
-            using (_instr.StartAck(slotName, last.EndLsn, batch.Count))
-            {
-                await stream.AcknowledgeAsync(last.EndLsn, ct);
-                Volatile.Write(ref _lastAcknowledgedLsn, last.EndLsn);
-                await checkpoints.SaveAsync(slotName, new Checkpoint(last.EndLsn, DateTimeOffset.UtcNow), ct);
-                status?.RecordProgress(last.EndLsn, lagSeconds, DateTimeOffset.UtcNow);
+                await stream.AcknowledgeAsync(endLsn, ct);
+                Volatile.Write(ref _lastAcknowledgedLsn, endLsn);
+                await checkpoints.SaveAsync(slotName, new Checkpoint(endLsn, DateTimeOffset.UtcNow), ct);
+                status.RecordProgress(endLsn, lagSeconds, DateTimeOffset.UtcNow);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.AddException(ex);
-            logger.TransactionBatchHalted(ex, slotName, batch.Count, batch[0].CommitLsn, last.EndLsn);
+            activity.Fail(ex);
+            logger.BatchHalted(ex, slotName, batch.Count, batch[0].CommitLsn, endLsn);
             throw;
         }
 
-        logger.TransactionBatchProcessed(slotName, batch.Count, totalChanges, last.EndLsn);
-        return totalChanges;
+        logger.BatchProcessed(slotName, batch.Count, processed, endLsn);
+        return processed;
     }
 
-    // Normal transaction: materialize the in-memory changes, dispatch them (with watermark/backfill handling),
-    // and resolve dependent fan-out.
-    private async Task<int> ProcessInMemoryAsync(CommittedTransaction transaction, CancellationToken ct)
+    // In-memory batch: materialize the changes in commit order, dispatch them (with watermark/backfill
+    // handling), and resolve dependent fan-out once for the whole batch.
+    private async Task<int> ProcessInMemoryAsync(IReadOnlyList<CommittedTransaction> batch, CancellationToken ct)
     {
-        var appEvents = new List<ChangeEvent>(transaction.Changes.Count);
-        var sawDependentChange = await MaterializeIntoAsync(appEvents, transaction.Changes, ct);
-
-        foreach (var ev in appEvents)
+        var totalChanges = batch.Sum(t => t.Changes.Count);
+        var appEvents = new List<ChangeEvent>(totalChanges);
+        var sawDependentChange = false;
+        foreach (var transaction in batch)
         {
-            _instr.RecordChange(slotName, ev.Action, backfill: false);
-        }
-
-        // A low watermark opens recording for its table before subsequent live changes are seen.
-        if (backfill is not null)
-        {
-            foreach (var wm in transaction.Watermarks)
+            foreach (var raw in transaction.Changes)
             {
-                if (wm.Prefix == WallabySchema.WatermarkLowPrefix)
-                {
-                    backfill.OnLowWatermark(wm.Token);
-                }
+                sawDependentChange = sawDependentChange
+                    || dependentResolver?.HasBindingFor(raw.Schema, raw.TableName) is true;
+                await changeEventFactory.AppendAsync(raw, appEvents, ct);
             }
-
-            RecordLiveKeys(appEvents);
         }
 
-        await DispatchChunkedAsync(appEvents, WallabyInstrumentation.SourceLive, ct);
+        // Only a solo transaction carries watermarks. A low watermark opens recording for its table before
+        // subsequent live changes are seen.
+        var watermarks = batch[0].Watermarks;
+        foreach (var wm in watermarks)
+        {
+            if (wm.Prefix == WallabySchema.WatermarkLowPrefix)
+            {
+                backfill.OnLowWatermark(wm.Token);
+            }
+        }
 
-        // Dependent fan-out: dispatch the first page per binding inline, offload any tail.
+        await DeliverAsync(appEvents, WallabyInstrumentation.SourceLive, ct);
+
+        // Dependent fan-out: dispatch the first page per binding inline, offload any tail. A primary key
+        // changed live anywhere in the batch suppresses its synthetic re-emit (live wins).
         if (sawDependentChange)
         {
-            await ResolveAndDispatchFanoutAsync(ToAsync(transaction.Changes, ct), BuildLiveKeyIndex(appEvents), ct);
+            var liveIndex = appEvents.Select(ev => (ev.Metadata.QualifiedTableName, ev.Key)).ToHashSet();
+            await ResolveAndDispatchFanoutAsync(ToAsync(batch, ct), liveIndex, ct);
         }
 
         // A high watermark closes the chunk: emit its surviving snapshot rows in stream order.
-        if (backfill is not null)
+        foreach (var wm in watermarks)
         {
-            foreach (var wm in transaction.Watermarks)
+            if (wm.Prefix == WallabySchema.WatermarkHighPrefix && backfill.TryTakeHighWindow(wm.Token, out var window))
             {
-                if (wm.Prefix == WallabySchema.WatermarkHighPrefix && backfill.TryTakeHighWindow(wm.Token, out var window))
-                {
-                    await EmitBackfillChunkAsync(window, ct);
-                }
+                await EmitBackfillChunkAsync(window, ct);
             }
         }
 
-        return transaction.Changes.Count;
+        return totalChanges;
     }
 
     // Streamed (large) transaction: read the spilled changes back in append order in bounded pages (never
@@ -322,29 +244,17 @@ internal sealed class WallabyPipeline(
 
             // Tracked so the fan-out's second spill read below is skipped for transactions that touched
             // no dependent table.
-            if (!sawDependentChange && dependentResolver is not null && dependentResolver.HasBindingFor(raw.Schema, raw.TableName))
-            {
-                sawDependentChange = true;
-            }
+            sawDependentChange = sawDependentChange
+                || dependentResolver?.HasBindingFor(raw.Schema, raw.TableName) is true;
 
-            var changeEvent = await changeEventFactory.CreateAsync(raw, ct);
-            if (changeEvent is null)
-            {
-                continue;
-            }
-            _instr.RecordChange(slotName, changeEvent.Action, backfill: false);
-            page.Add(changeEvent);
-
+            await changeEventFactory.AppendAsync(raw, page, ct);
             if (page.Count >= maxBatchSize)
             {
-                await DispatchPageAsync(page, ct);
+                await DeliverAsync(page, WallabyInstrumentation.SourceLive, ct);
                 page = new List<ChangeEvent>(maxBatchSize);
             }
         }
-        if (page.Count > 0)
-        {
-            await DispatchPageAsync(page, ct);
-        }
+        await DeliverAsync(page, WallabyInstrumentation.SourceLive, ct);
 
         // Fan-out over the same streamed changes (re-read from the spill, bounded by distinct lookup keys).
         // Same-transaction live-key exclusion is skipped (it would need the whole txn's keys in memory); a
@@ -358,53 +268,28 @@ internal sealed class WallabyPipeline(
         return idx;
     }
 
-    private async Task DispatchPageAsync(List<ChangeEvent> page, CancellationToken ct)
+    // Deliver changes seen on the stream (or synthesized from them), recording their keys first so an open
+    // backfill window drops its older snapshot of the same rows.
+    private async Task DeliverAsync(List<ChangeEvent> events, string source, CancellationToken ct)
     {
-        if (backfill is not null)
+        foreach (var ev in events)
         {
-            RecordLiveKeys(page);
-        }
-        await DispatchAsync(page, WallabyInstrumentation.SourceLive, ct);
-    }
+            instrumentation.RecordChange(slotName, ev.Action, backfill: false);
 
-    // Materialize raw changes into change events, returning whether any change can trigger dependent
-    // fan-out, so transactions that touched no dependent table skip the fan-out resolve entirely.
-    private async Task<bool> MaterializeIntoAsync(
-        List<ChangeEvent> appEvents, IReadOnlyList<RawChange> changes, CancellationToken ct)
-    {
-        var sawDependentChange = false;
-        foreach (var raw in changes)
-        {
-            if (!sawDependentChange && dependentResolver is not null && dependentResolver.HasBindingFor(raw.Schema, raw.TableName))
+            // Avoid forcing DocumentKey materialization unless a backfill window is recording for the
+            // same table; skipping it is the common steady-state hot path.
+            if (backfill.IsRecording(ev.Metadata.QualifiedTableName))
             {
-                sawDependentChange = true;
-            }
-
-            var changeEvent = await changeEventFactory.CreateAsync(raw, ct);
-            if (changeEvent is not null)
-            {
-                appEvents.Add(changeEvent);
+                backfill.RecordLiveKey(ev.Metadata.QualifiedTableName, ev.Key);
             }
         }
-        return sawDependentChange;
+        await DispatchChunkedAsync(events, source, ct);
     }
 
     private static readonly IReadOnlySet<(string, DocumentKey)> EmptyKeys = new HashSet<(string, DocumentKey)>();
 
-    // Adapt an in-memory change list to the async stream the fan-out resolver consumes (so the same resolver
-    // path serves both the in-memory and the spill-backed source).
-    private static async IAsyncEnumerable<RawChange> ToAsync(
-        IReadOnlyList<RawChange> changes, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
-    {
-        foreach (var change in changes)
-        {
-            ct.ThrowIfCancellationRequested();
-            yield return change;
-        }
-        await Task.CompletedTask;
-    }
-
-    // Same adaptation over a whole batch's transactions, in commit order.
+    // Adapt a batch's in-memory changes, in commit order, to the async stream the fan-out resolver consumes
+    // (so the same resolver path serves both the in-memory and the spill-backed source).
     private static async IAsyncEnumerable<RawChange> ToAsync(
         IReadOnlyList<CommittedTransaction> batch, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
@@ -419,16 +304,10 @@ internal sealed class WallabyPipeline(
         await Task.CompletedTask;
     }
 
-    // Wide tails offload to the fan-out queue as the resolver cuts them; without a queue the callback is
-    // null and the resolver delivers only each binding's inline first page.
-    private readonly Func<ScopedFanoutSpec, CancellationToken, Task>? _enqueueTail = fanoutQueue is null
-        ? null
-        : fanoutQueue.EnqueueAsync;
-
     private async Task ResolveAndDispatchFanoutAsync(
         IAsyncEnumerable<RawChange> changes, IReadOnlySet<(string, DocumentKey)> liveIndex, CancellationToken ct)
     {
-        var results = await dependentResolver!.ResolveFirstPagesAsync(changes, maxBatchSize, _enqueueTail, ct);
+        var results = await dependentResolver!.ResolveFirstPagesAsync(changes, maxBatchSize, ct);
         if (results.Count == 0)
         {
             return;
@@ -438,7 +317,10 @@ internal sealed class WallabyPipeline(
         {
             if (result.RebackfillTable is { } wide)
             {
-                await RequestWholeTableRebackfillAsync(wide, ct);
+                // Warned unconditionally: the request only takes effect for a table the scheduler backfills,
+                // so an operator has to see it even when it lands as a no-op.
+                logger.FanoutKeyCapExceeded(wide.QualifiedName);
+                await backfillStore.RequestAsync(wide.QualifiedName, purge: false, ct);
                 continue;
             }
 
@@ -453,56 +335,13 @@ internal sealed class WallabyPipeline(
                 events.Add(changeEvent);
             }
 
-            foreach (var ev in events)
-            {
-                _instr.RecordChange(slotName, ev.Action, backfill: false);
-            }
-            if (backfill is not null)
-            {
-                RecordLiveKeys(events);
-            }
-
-            await DispatchChunkedAsync(events, WallabyInstrumentation.SourceFanout, ct);
+            await DeliverAsync(events, WallabyInstrumentation.SourceFanout, ct);
         }
-    }
-
-    // Warned unconditionally: the request only takes effect for a table the scheduler backfills, so an
-    // operator has to see it even when it lands as a no-op.
-    private async Task RequestWholeTableRebackfillAsync(CapturedTable table, CancellationToken ct)
-    {
-        logger.FanoutKeyCapExceeded(table.QualifiedName);
-        if (backfillStore is not null)
-        {
-            await backfillStore.RequestAsync(table.QualifiedName, purge: false, ct);
-        }
-    }
-
-    private void RecordLiveKeys(List<ChangeEvent> events)
-    {
-        foreach (var ev in events)
-        {
-            // Avoid forcing DocumentKey materialization unless a backfill window is recording for the
-            // same table; skipping it is the common steady-state hot path.
-            if (backfill!.IsRecording(ev.Metadata.QualifiedTableName))
-            {
-                backfill.RecordLiveKey(ev.Metadata.QualifiedTableName, ev.Key);
-            }
-        }
-    }
-
-    private static HashSet<(string Table, DocumentKey Key)> BuildLiveKeyIndex(List<ChangeEvent> events)
-    {
-        var index = new HashSet<(string, DocumentKey)>(events.Count);
-        foreach (var ev in events)
-        {
-            index.Add((ev.Metadata.QualifiedTableName, ev.Key));
-        }
-        return index;
     }
 
     private async Task EmitBackfillChunkAsync(PendingWindow window, CancellationToken ct)
     {
-        using var activity = _instr.StartBackfillChunk(window.SourceContext);
+        using var activity = instrumentation.StartBackfillChunk(window.SourceContext);
         try
         {
             var events = new List<ChangeEvent>(window.Buffer.Count);
@@ -523,7 +362,7 @@ internal sealed class WallabyPipeline(
 
             foreach (var ev in events)
             {
-                _instr.RecordChange(slotName, ev.Action, backfill: true);
+                instrumentation.RecordChange(slotName, ev.Action, backfill: true);
             }
 
             await DispatchChunkedAsync(events, WallabyInstrumentation.SourceBackfill, ct);
@@ -539,8 +378,7 @@ internal sealed class WallabyPipeline(
         }
         catch (Exception ex)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.AddException(ex);
+            activity.Fail(ex);
             // Fault the waiter so the backfill loop throws instead of persisting progress for an unapplied chunk.
             window.Completed.TrySetException(ex);
             throw;
@@ -578,7 +416,7 @@ internal sealed class WallabyPipeline(
 
     private async Task DispatchAsync(IReadOnlyList<ChangeEvent> events, string source, CancellationToken ct)
     {
-        using var activity = _instr.StartRoute();
+        using var activity = instrumentation.StartRoute();
         activity?.SetTag("wallaby.batch.size", events.Count);
         activity?.SetTag(WallabyInstrumentation.SourceTag, source);
         var routed = await router.RouteAsync(events, ct);
@@ -594,8 +432,8 @@ internal static partial class WallabyPipelineLog
     [LoggerMessage(Level = LogLevel.Information, Message = "Wallaby pipeline started for slot {Slot}.")]
     internal static partial void PipelineStarted(this ILogger logger, string slot);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Processed batch for slot {Slot} ({Changes} change(s)); acknowledged LSN {EndLsn}.")]
-    internal static partial void BatchProcessed(this ILogger logger, string slot, int changes, ulong endLsn);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Processed a batch of {Transactions} transaction(s) ({Changes} change(s)) for slot {Slot}; acknowledged LSN {EndLsn}.")]
+    internal static partial void BatchProcessed(this ILogger logger, string slot, int transactions, int changes, ulong endLsn);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Slot {Slot} processed {Transactions} transaction(s) ({Changes} change(s)) in the last {Seconds}s; acknowledged LSN {EndLsn}.")]
     internal static partial void ProcessedRollup(this ILogger logger, string slot, long transactions, long changes, long seconds, ulong endLsn);
@@ -605,14 +443,6 @@ internal static partial class WallabyPipelineLog
         "propagated to sinks: documents already delivered for these tables remain, and their sinks now " +
         "diverge from the database. Purge the destination and re-run a backfill to converge.")]
     internal static partial void TruncateNotPropagated(this ILogger logger, string tables, string slot);
-
-    [LoggerMessage(Level = LogLevel.Error, Message =
-        "Delivery of the transaction ending at LSN {EndLsn} on slot '{Slot}' failed and is halted; the " +
-        "leader will restart and retry this transaction. Delivery does not advance until the cause is resolved.")]
-    internal static partial void TransactionHalted(this ILogger logger, Exception ex, string slot, ulong endLsn);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Processed a batch of {Transactions} transaction(s) ({Changes} change(s)) for slot {Slot}; acknowledged LSN {EndLsn}.")]
-    internal static partial void TransactionBatchProcessed(this ILogger logger, string slot, int transactions, long changes, ulong endLsn);
 
     [LoggerMessage(Level = LogLevel.Warning, Message =
         "A dependent fan-out touched more distinct lookup keys in one transaction than " +
@@ -625,6 +455,6 @@ internal static partial class WallabyPipelineLog
         "Delivery of a batch of {Transactions} transaction(s) (LSNs {FirstCommitLsn}..{EndLsn}) on slot '{Slot}' " +
         "failed and is halted; nothing in the batch was acknowledged, and the leader will restart and redeliver " +
         "it. Delivery does not advance until the cause is resolved.")]
-    internal static partial void TransactionBatchHalted(
+    internal static partial void BatchHalted(
         this ILogger logger, Exception ex, string slot, int transactions, ulong firstCommitLsn, ulong endLsn);
 }

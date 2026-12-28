@@ -140,7 +140,7 @@ internal static class EfCoreCaptureModelBuilder
         // Union of primary + dependent tables, de-duplicated by (schema, table). A table that is both
         // primary-mapped and the target of a DependsOn appears once — the primary capture is canonical.
         var byQualifiedName = primaries.ToDictionary(
-            p => (p.Table.Schema, p.Table.TableName),
+            p => new QualifiedTable(p.Table.Schema, p.Table.TableName),
             p => p.Table);
         var bindings = new List<DependentBinding>();
         var paths = new List<DependentPathBinding>();
@@ -222,7 +222,7 @@ internal static class EfCoreCaptureModelBuilder
     }
 
     private static CapturedTable GetOrAddDependentTable(
-        Dictionary<(string Schema, string Table), CapturedTable> byQualifiedName, IEntityType dependentEntityType,
+        Dictionary<QualifiedTable, CapturedTable> byQualifiedName, IEntityType dependentEntityType,
         IReadOnlyDictionary<string, IReadOnlySet<string>> consumedProperties)
     {
         var schema = dependentEntityType.GetSchema() ?? "public";
@@ -230,7 +230,8 @@ internal static class EfCoreCaptureModelBuilder
             ?? throw new WallabyConfigurationException(
                 $"Dependency target '{dependentEntityType.ClrType.FullName}' has no table — it must be a table-backed entity.");
 
-        if (byQualifiedName.TryGetValue((schema, tableName), out var existing))
+        var name = new QualifiedTable(schema, tableName);
+        if (byQualifiedName.TryGetValue(name, out var existing))
         {
             return existing;
         }
@@ -239,7 +240,7 @@ internal static class EfCoreCaptureModelBuilder
             dependentEntityType, requiresFullReplicaIdentity: false,
             consumedProperties.GetValueOrDefault(dependentEntityType.Name),
             requiresMaterializedEntity: false);
-        byQualifiedName[(schema, tableName)] = built;
+        byQualifiedName[name] = built;
         return built;
     }
 
@@ -272,6 +273,7 @@ internal static class EfCoreCaptureModelBuilder
                 PropertyName = leaf.Path,
                 ColumnName = columnName,
                 ClrType = leaf.Property.ClrType,
+                ProviderClrType = leaf.Property.FindTypeMapping()?.Converter?.ProviderClrType ?? leaf.Property.ClrType,
             };
             columns.Add(column);
             columnsByProperty[leaf.Path] = column;

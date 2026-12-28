@@ -39,7 +39,7 @@ internal static class ColumnListPlanner
         if (catalog.RelKind == "p")
         {
             return (candidate with { Columns = null },
-                $"Table {candidate.QualifiedName} is partitioned; publishing all columns " +
+                $"Table {candidate.Table.QualifiedName} is partitioned; publishing all columns " +
                 "(a column list cannot be validated against each partition's replica identity)." +
                 SelectionStillApplies);
         }
@@ -47,7 +47,7 @@ internal static class ColumnListPlanner
         if (catalog.RelReplIdent == "f")
         {
             return (candidate with { Columns = null },
-                $"Table {candidate.QualifiedName} has REPLICA IDENTITY FULL; publishing all columns " +
+                $"Table {candidate.Table.QualifiedName} has REPLICA IDENTITY FULL; publishing all columns " +
                 "(a publication column list must cover the replica identity, and FULL covers every column)." +
                 SelectionStillApplies);
         }
@@ -59,7 +59,7 @@ internal static class ColumnListPlanner
             var uncovered = catalog.ReplicaIdentityIndexColumns
                 .Where(ic => !columns.Contains(ic, StringComparer.Ordinal));
             return (candidate with { Columns = null },
-                $"Table {candidate.QualifiedName} uses REPLICA IDENTITY USING INDEX with column(s) " +
+                $"Table {candidate.Table.QualifiedName} uses REPLICA IDENTITY USING INDEX with column(s) " +
                 $"{string.Join(", ", uncovered)} outside the captured set; publishing all columns." +
                 SelectionStillApplies);
         }

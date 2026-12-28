@@ -5,7 +5,7 @@ namespace Wallaby.Tests.Unit;
 public class ColumnListPlannerTests
 {
     private static PublicationTableSpec Listed(params string[] columns)
-        => new("public", "products", columns);
+        => new(new("public", "products"), columns);
 
     private static TableCatalogInfo Catalog(
         string relReplIdent = "d", string[]? indexColumns = null, string relKind = "r")
@@ -14,7 +14,7 @@ public class ColumnListPlannerTests
     [Test]
     public void Whole_table_candidate_passes_through()
     {
-        var candidate = PublicationTableSpec.WholeTable("public", "products");
+        var candidate = new PublicationTableSpec(new("public", "products"), Columns: null);
 
         var (effective, warning) = ColumnListPlanner.Plan(candidate, Catalog("f"));
 

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Wallaby.Abstractions;
 
 namespace Wallaby.Sinks;
@@ -97,19 +98,7 @@ public static class SinkEnvelopeJson
     /// </summary>
     public static void WriteDocument(Utf8JsonWriter writer, IReadOnlyDictionary<string, object?> document,
         string documentId, JsonSerializerOptions? serializerOptions, string? skipField)
-    {
-        writer.WriteStartObject();
-        foreach (var field in document)
-        {
-            if (field.Key == skipField)
-            {
-                continue;
-            }
-            writer.WritePropertyName(field.Key);
-            WriteValue(writer, field.Value, field.Key, documentId, serializerOptions);
-        }
-        writer.WriteEndObject();
-    }
+        => WriteEntries(writer, document, documentId, serializerOptions, skipField);
 
     private static void WriteValue(Utf8JsonWriter writer, object? value, string key, string documentId,
         JsonSerializerOptions? serializerOptions)
@@ -127,8 +116,10 @@ public static class SinkEnvelopeJson
             case ushort us: writer.WriteNumberValue(us); break;
             case uint ui: writer.WriteNumberValue(ui); break;
             case ulong ul: writer.WriteNumberValue(ul); break;
-            case float f: writer.WriteNumberValue(f); break;
-            case double d: writer.WriteNumberValue(d); break;
+            case float f: WriteFloat(writer, f); break;
+            case double d when double.IsFinite(d): writer.WriteNumberValue(d); break;
+            // JSON has no NaN or Infinity.
+            case double: writer.WriteNullValue(); break;
             case decimal m: writer.WriteNumberValue(m); break;
             case Guid g: writer.WriteStringValue(g); break;
             case DateTime dt: writer.WriteStringValue(dt); break;
@@ -146,6 +137,12 @@ public static class SinkEnvelopeJson
             case IReadOnlyDictionary<string, object?> nested:
                 WriteDocument(writer, nested, documentId, serializerOptions);
                 break;
+            case JsonNode node: node.WriteTo(writer, serializerOptions); break;
+            case IDictionary<string, object?> map: WriteEntries(writer, map, documentId, serializerOptions); break;
+            case IDictionary dictionary when HasStringKeys(dictionary):
+                WriteEntries(writer, dictionary, documentId, serializerOptions);
+                break;
+            case IDictionary: WriteFallback(writer, value, key, documentId, serializerOptions); break;
             case IEnumerable sequence:
                 writer.WriteStartArray();
                 foreach (var item in sequence)
@@ -165,9 +162,62 @@ public static class SinkEnvelopeJson
         writer.WriteStartArray();
         foreach (var value in values)
         {
-            writer.WriteNumberValue(value);
+            WriteFloat(writer, value);
         }
         writer.WriteEndArray();
+    }
+
+    private static void WriteFloat(Utf8JsonWriter writer, float value)
+    {
+        if (float.IsFinite(value))
+        {
+            writer.WriteNumberValue(value);
+        }
+        else
+        {
+            writer.WriteNullValue();
+        }
+    }
+
+    private static bool HasStringKeys(IDictionary dictionary)
+    {
+        foreach (var key in dictionary.Keys)
+        {
+            if (key is not string)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void WriteEntries(Utf8JsonWriter writer, IDictionary entries, string documentId,
+        JsonSerializerOptions? serializerOptions)
+    {
+        writer.WriteStartObject();
+        foreach (DictionaryEntry entry in entries)
+        {
+            var name = (string)entry.Key;
+            writer.WritePropertyName(name);
+            WriteValue(writer, entry.Value, name, documentId, serializerOptions);
+        }
+        writer.WriteEndObject();
+    }
+
+    private static void WriteEntries(Utf8JsonWriter writer, IEnumerable<KeyValuePair<string, object?>> entries,
+        string documentId, JsonSerializerOptions? serializerOptions, string? skipField = null)
+    {
+        writer.WriteStartObject();
+        foreach (var (name, value) in entries)
+        {
+            if (name == skipField)
+            {
+                continue;
+            }
+            writer.WritePropertyName(name);
+            WriteValue(writer, value, name, documentId, serializerOptions);
+        }
+        writer.WriteEndObject();
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026",

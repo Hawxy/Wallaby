@@ -56,7 +56,7 @@ internal sealed class WatermarkBackfillCoordinator(
         var runId = Guid.NewGuid().ToString("N");
         var pager = new KeysetPager(table, backfillRunId: runId);
         var pkColumns = table.PrimaryKey.Select(c => c.ColumnName).ToArray();
-        var pkTypes = table.PrimaryKey.Select(c => c.ClrType).ToArray();
+        var pkTypes = table.PrimaryKey.Select(c => c.ProviderClrType).ToArray();
         var existing = await store.GetAsync(table.QualifiedName, ct);
 
         long startRows;
@@ -240,8 +240,7 @@ internal sealed class WatermarkBackfillCoordinator(
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            activity?.AddException(ex);
+            activity.Fail(ex);
             throw;
         }
         finally

@@ -82,7 +82,7 @@ public class ChangeEventFactoryReselectTests
         var reselector = new StubReselector(Healed);
         var instrumentation = new WallabyInstrumentation();
         using var reselected = new MetricCollector<long>(instrumentation.Meter, "wallaby.changes.reselected");
-        var factory = new ChangeEventFactory(materializer, reselector, instrumentation: instrumentation);
+        var factory = new ChangeEventFactory(materializer, new WallabyModel([]), reselector, instrumentation: instrumentation);
 
         var ev = await factory.CreateAsync(ToastedUpdate(), CancellationToken.None);
 
@@ -107,7 +107,7 @@ public class ChangeEventFactoryReselectTests
         var instrumentation = new WallabyInstrumentation();
         using var reselected = new MetricCollector<long>(instrumentation.Meter, "wallaby.changes.reselected");
         var factory = new ChangeEventFactory(
-            new ToastAwareMaterializer(), new StubReselector(_ => null), instrumentation: instrumentation);
+            new ToastAwareMaterializer(), new WallabyModel([]), new StubReselector(_ => null), instrumentation: instrumentation);
 
         var ev = await factory.CreateAsync(ToastedUpdate(), CancellationToken.None);
 
@@ -121,7 +121,7 @@ public class ChangeEventFactoryReselectTests
     {
         var inner = new TimeoutException("connection timed out");
         var factory = new ChangeEventFactory(
-            new ToastAwareMaterializer(), new StubReselector(_ => throw inner));
+            new ToastAwareMaterializer(), new WallabyModel([]), new StubReselector(_ => throw inner));
 
         var ex = await Should.ThrowAsync<InvalidOperationException>(
             async () => await factory.CreateAsync(ToastedUpdate(), CancellationToken.None));
@@ -136,7 +136,7 @@ public class ChangeEventFactoryReselectTests
     public async Task Repeated_heals_on_one_table_log_once_then_roll_up()
     {
         var logger = new Microsoft.Extensions.Logging.Testing.FakeLogger();
-        var factory = new ChangeEventFactory(new ToastAwareMaterializer(), new StubReselector(Healed), logger);
+        var factory = new ChangeEventFactory(new ToastAwareMaterializer(), new WallabyModel([]), new StubReselector(Healed), logger);
 
         // Three heals inside one rollup interval: the first logs, the rest are suppressed.
         for (var i = 0; i < 3; i++)
@@ -153,7 +153,7 @@ public class ChangeEventFactoryReselectTests
     [Test]
     public async Task Without_a_reselector_the_change_is_a_poison_change()
     {
-        var factory = new ChangeEventFactory(new ToastAwareMaterializer());
+        var factory = new ChangeEventFactory(new ToastAwareMaterializer(), new WallabyModel([]));
 
         var ex = await Should.ThrowAsync<InvalidOperationException>(
             async () => await factory.CreateAsync(ToastedUpdate(), CancellationToken.None));
@@ -167,7 +167,7 @@ public class ChangeEventFactoryReselectTests
     public async Task A_read_action_change_never_reselects()
     {
         var reselector = new StubReselector(Healed);
-        var factory = new ChangeEventFactory(new ToastAwareMaterializer(), reselector);
+        var factory = new ChangeEventFactory(new ToastAwareMaterializer(), new WallabyModel([]), reselector);
 
         await Should.ThrowAsync<InvalidOperationException>(
             async () => await factory.CreateAsync(ToastedUpdate(ChangeAction.Read), CancellationToken.None));

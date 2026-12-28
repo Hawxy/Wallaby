@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Wallaby.Abstractions;
 using Wallaby.Diagnostics;
@@ -59,7 +58,7 @@ internal sealed class SinkPurgeRunner(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                activity.Fail(ex);
                 throw;
             }
             purged?.Add(target.Key);

@@ -160,6 +160,90 @@ public class MappingChangeRouterTests
         routed.Select(r => r.Record.DocumentId).ShouldBe(["doc-1", "doc-2", "doc-3"], ignoreOrder: true);
     }
 
+    // ---- rows moving to another document ----
+
+    // The row's document id travels in the entity; an update names the id it replaced.
+    private static ChangeEvent Row(ChangeAction action, int key, string id, string? replaced = null)
+    {
+        ChangeEvent Of(ChangeAction a, string value) => TestChanges.Change(typeof(Doc), key, a) with { Entity = value };
+        var change = Of(action, id);
+        change.ReplacedRow = replaced is null ? null : new Lazy<ChangeEvent?>(() => Of(ChangeAction.Delete, replaced));
+        return change;
+    }
+
+    private static MappingChangeRouter EntityKeyedRouter() => KeyedRouter(c => (string?)c.Entity is { Length: > 0 } id
+        ? id
+        : throw new InvalidOperationException("no id"));
+
+    private static async Task<IEnumerable<(string, bool)>> RouteRowsAsync(params ChangeEvent[] changes)
+        => (await EntityKeyedRouter().RouteAsync(changes, CancellationToken.None))
+            .Select(r => (r.Record.DocumentId, r.Record.IsDeletion));
+
+    [Test]
+    public async Task A_changed_custom_id_deletes_the_document_under_the_old_one()
+    {
+        (await RouteRowsAsync(Row(ChangeAction.Update, 1, "new", replaced: "old")))
+            .ShouldBe([("old", true), ("new", false)]);
+    }
+
+    [Test]
+    public async Task An_unchanged_custom_id_deletes_nothing()
+    {
+        (await RouteRowsAsync(Row(ChangeAction.Update, 1, "same", replaced: "same"))).ShouldBe([("same", false)]);
+    }
+
+    [Test]
+    public async Task Every_id_a_row_had_within_the_batch_is_deleted()
+    {
+        (await RouteRowsAsync(
+                Row(ChangeAction.Update, 1, "b", replaced: "a"),
+                Row(ChangeAction.Update, 1, "c", replaced: "b")))
+            .ShouldBe([("a", true), ("b", true), ("c", false)]);
+
+        (await RouteRowsAsync(Row(ChangeAction.Delete, 1, "a"), Row(ChangeAction.Insert, 1, "b")))
+            .ShouldBe([("a", true), ("b", false)]);
+    }
+
+    [Test]
+    public async Task An_old_id_another_row_took_over_in_the_batch_is_kept()
+    {
+        // In either order: rows 1 and 2 swap ids.
+        (await RouteRowsAsync(
+                Row(ChangeAction.Update, 1, "b", replaced: "a"),
+                Row(ChangeAction.Update, 2, "a", replaced: "b")))
+            .ShouldBe([("b", false), ("a", false)]);
+    }
+
+    [Test]
+    public async Task An_old_row_that_never_had_an_id_does_not_halt_the_update()
+    {
+        (await RouteRowsAsync(Row(ChangeAction.Update, 1, "new", replaced: ""))).ShouldBe([("new", false)]);
+        (await RouteRowsAsync(
+                Row(ChangeAction.Delete, 1, "") with { IsReplacedRow = true },
+                Row(ChangeAction.Update, 2, "new")))
+            .ShouldBe([("new", false)]);
+
+        // A real delete still halts.
+        await Should.ThrowAsync<InvalidOperationException>(() => RouteRowsAsync(Row(ChangeAction.Delete, 1, "")));
+    }
+
+    [Test]
+    public async Task A_changed_scope_deletes_the_document_from_the_old_destination()
+    {
+        var router = new MappingChangeRouter(
+        [
+            TestChanges.Mapping(typeof(Doc), new RecordingTransform(), new FakeSessionProvider(), c => c.Entity) with
+            {
+                DestinationSelector = scope => $"docs-{scope}",
+            },
+        ]);
+
+        var routed = await router.RouteAsync([Row(ChangeAction.Update, 1, "b", replaced: "a")], CancellationToken.None);
+
+        routed.Select(r => (r.Record.Destination, r.Record.DocumentId, r.Record.IsDeletion))
+            .ShouldBe([("docs-a", "1", true), ("docs-b", "1", false)]);
+    }
+
     private sealed class OtherDoc;
 
     [Test]

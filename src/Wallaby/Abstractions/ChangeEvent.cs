@@ -35,6 +35,16 @@ public sealed record ChangeEvent(
     /// The primary key of this change as a <see cref="DocumentKey"/>.
     /// </summary>
     public DocumentKey Key => field ??= new DocumentKey(PrimaryKey);
+
+    /// <summary>
+    /// The row an update replaced, in the form of its delete, so routing can find the document it was
+    /// delivered under. Null when the change carried no old row, or when the primary key changed (the old row
+    /// is then an event of its own, see <see cref="IsReplacedRow"/>).
+    /// </summary>
+    internal Lazy<ChangeEvent?>? ReplacedRow { get; set; }
+
+    /// <summary>True for the delete that stands for the old key of an update that changed the primary key.</summary>
+    internal bool IsReplacedRow { get; init; }
 }
 
 /// <summary>

@@ -5,15 +5,16 @@ namespace Wallaby.Internal.SelfConfig;
 
 /// <summary>
 /// Creates or adopts a pgoutput logical replication slot and records it in <c>wallaby.slot_registry</c>.
-/// A pre-existing slot of the wrong type fails fast; a server-invalidated slot (wal_status=lost) is
+/// A pre-existing slot of the wrong type or of another database fails fast; a server-invalidated slot (wal_status=lost) is
 /// dropped and recreated.
 /// </summary>
 internal sealed class SlotProvisioner(ILogger logger)
 {
     /// <summary>
-    /// Ensures the slot exists. <c>Recreated</c> is true when the slot was created this call but a
-    /// <c>wallaby.slot_registry</c> row for it already existed: the installation had a slot before
-    /// (suspension finalize, manual drop, server invalidation), so stream continuity cannot be assumed.
+    /// Ensures the slot exists. <c>Recreated</c> is true when a <c>wallaby.slot_registry</c> row for the slot
+    /// already existed when it was created: the installation had a slot before (suspension finalize, manual
+    /// drop, server invalidation), so stream continuity cannot be assumed. It stays true on later calls until
+    /// <see cref="ConfirmRecreationAsync"/>, so a crash before the caller repaired the gap is not forgotten.
     /// </summary>
     public async Task<(bool Created, string? ConsistentPoint, bool Recreated)> EnsureAsync(
         NpgsqlConnection connection, string slot, string publication, string kind, bool publicationManaged,
@@ -22,7 +23,16 @@ internal sealed class SlotProvisioner(ILogger logger)
         var existing = await GetSlotAsync(connection, slot, ct);
         if (existing is not null)
         {
-            var (slotType, plugin, walStatus, invalidationReason) = existing.Value;
+            var (slotType, plugin, walStatus, invalidationReason, foreignDatabase, confirmedFlush) = existing.Value;
+
+            // Slot names are unique per server, not per database. A foreign slot can neither be streamed from
+            // here nor safely dropped.
+            if (foreignDatabase is not null)
+            {
+                throw new WallabyConfigurationException(
+                    $"Replication slot '{slot}' already exists but belongs to database '{foreignDatabase}'. Slot " +
+                    "names are shared by every database on the server; use a different slot name for this one.");
+            }
 
             // Adopting an existing slot requires a pgoutput logical slot; a physical slot or a different
             // output plugin can't serve this purpose, so fail fast.
@@ -37,22 +47,31 @@ internal sealed class SlotProvisioner(ILogger logger)
 
             if (!string.Equals(walStatus, "lost", StringComparison.Ordinal))
             {
-                // Record the adopted slot so wallaby.slot_registry reflects reality (we don't know its original
-                // consistent point, so keep any value already recorded).
+                var recreatePending = await PgExec.ScalarBoolAsync(
+                    connection,
+                    "SELECT EXISTS (SELECT 1 FROM wallaby.slot_registry WHERE slot_name = @s AND recreate_pending)",
+                    ct, ("s", slot));
+
+                // Record the adopted slot so wallaby.slot_registry reflects reality. Its original consistent
+                // point is unknown, so any value already recorded is kept; a recreated slot nobody has streamed
+                // from yet still confirms exactly that point.
+                var recovered = recreatePending ? confirmedFlush : null;
                 await UpsertSlotRegistryAsync(
-                    connection, slot, publication, consistentPoint: null, kind, publicationManaged, ct);
-                return (false, null, false);
+                    connection, slot, publication, recovered, kind, publicationManaged, ct);
+                return (false, recovered, recreatePending);
             }
 
             // The server invalidated the slot (max_slot_wal_keep_size exceeded, idle_replication_slot_timeout
             // on PG18+, ...); streaming from it can never resume. Recreate it: the caller repairs the missed
             // window via checkpoint gap detection and re-backfill.
             logger.SlotInvalidated(slot, invalidationReason ?? "unknown");
+            await MarkRecreationAsync(connection, slot, kind, ct);
             await PgExec.ExecuteAsync(connection, "SELECT pg_drop_replication_slot(@s)", ct, ("s", slot));
         }
 
         var alreadyRegistered = await PgExec.ScalarBoolAsync(
             connection, "SELECT EXISTS (SELECT 1 FROM wallaby.slot_registry WHERE slot_name = @s)", ct, ("s", slot));
+        await MarkRecreationAsync(connection, slot, kind, ct);
 
         var consistentPoint = await PgExec.ScalarStringAsync(
             connection, "SELECT lsn::text FROM pg_create_logical_replication_slot(@s, 'pgoutput')", ct, ("s", slot));
@@ -63,13 +82,30 @@ internal sealed class SlotProvisioner(ILogger logger)
         return (true, consistentPoint, alreadyRegistered);
     }
 
+    /// <summary>Record that the changes a recreated slot missed are repaired (or that there were none).</summary>
+    public static Task ConfirmRecreationAsync(NpgsqlDataSource dataSource, string slot, CancellationToken ct)
+        => PgExec.ExecuteAsync(
+            dataSource,
+            "UPDATE wallaby.slot_registry SET recreate_pending = false WHERE slot_name = @s AND recreate_pending",
+            ct, ("s", slot));
+
+    // Creating a slot is not transactional with the registry, so the intent is written first. No row means a
+    // first-ever slot, which has missed nothing. External slots are repaired by their own consumers.
+    private static Task MarkRecreationAsync(NpgsqlConnection connection, string slot, string kind, CancellationToken ct)
+        => kind == "primary"
+            ? PgExec.ExecuteAsync(
+                connection,
+                "UPDATE wallaby.slot_registry SET recreate_pending = true WHERE slot_name = @s", ct, ("s", slot))
+            : Task.CompletedTask;
+
     // invalidation_reason exists from PG17; the jsonb projection reads null on older servers.
-    private static async Task<(string SlotType, string? Plugin, string? WalStatus, string? InvalidationReason)?> GetSlotAsync(
+    private static async Task<(string SlotType, string? Plugin, string? WalStatus, string? InvalidationReason, string? ForeignDatabase, string? ConfirmedFlush)?> GetSlotAsync(
         NpgsqlConnection connection, string slot, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(
             """
-            SELECT slot_type, plugin, wal_status::text, to_jsonb(s) ->> 'invalidation_reason'
+            SELECT slot_type, plugin, wal_status::text, to_jsonb(s) ->> 'invalidation_reason',
+                   CASE WHEN database <> current_database() THEN database END, confirmed_flush_lsn::text
             FROM pg_replication_slots s WHERE slot_name = @s
             """, connection);
         cmd.Parameters.AddWithValue("s", slot);
@@ -83,7 +119,9 @@ internal sealed class SlotProvisioner(ILogger logger)
         var plugin = reader.IsDBNull(1) ? null : reader.GetString(1);
         var walStatus = reader.IsDBNull(2) ? null : reader.GetString(2);
         var invalidationReason = reader.IsDBNull(3) ? null : reader.GetString(3);
-        return (slotType, plugin, walStatus, invalidationReason);
+        var foreignDatabase = reader.IsDBNull(4) ? null : reader.GetString(4);
+        var confirmedFlush = reader.IsDBNull(5) ? null : reader.GetString(5);
+        return (slotType, plugin, walStatus, invalidationReason, foreignDatabase, confirmedFlush);
     }
 
     private static Task UpsertSlotRegistryAsync(

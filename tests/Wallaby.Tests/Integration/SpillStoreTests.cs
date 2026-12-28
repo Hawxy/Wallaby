@@ -1,5 +1,7 @@
 using Npgsql;
+using NpgsqlTypes;
 using Wallaby.Abstractions;
+using Wallaby.Internal;
 using Wallaby.Internal.Replication;
 using Wallaby.Internal.State;
 using Wallaby.Model;
@@ -211,5 +213,84 @@ public class SpillStoreTests(PostgresFixture pg)
             await spill.ClearAsync(CancellationToken.None);
             await spill.DisposeAsync();
         }
+    }
+
+    // Every value the wire decoder can produce must survive a spill, compared by asking the server.
+    [Test]
+    [Arguments("int4range", "[1,5)")]
+    [Arguments("int4range", "empty")]
+    [Arguments("int8range", "(,9)")]
+    [Arguments("numrange", "[1.5,2.5]")]
+    [Arguments("tsrange", "[2024-01-01 01:02:03.123456,)")]
+    [Arguments("tstzrange", "(2024-01-01 01:02:03+00,2025-01-01 00:00:00+00]")]
+    [Arguments("daterange", "[2024-01-01,2024-02-01)")]
+    [Arguments("int4multirange", "{[1,3),[5,8)}")]
+    [Arguments("datemultirange", "{}")]
+    [Arguments("tstzrange[]", "{NULL,\"[2024-01-01 00:00:00+00,)\"}")]
+    [Arguments("tsvector", "'a':1A,3 'it''s':2B 'pl\\\\ain'")]
+    [Arguments("tsquery", "'a' & !( 'b':* | 'c':AB ) <2> 'it''s'")]
+    [Arguments("tsvector", "")]
+    [Arguments("tsvector", "'a b':1 'c:d':2,3C '\\\\\\\\x'")]
+    [Arguments("tsquery", "'a b' & 'c:d':* & '\\\\x' & !!'z'")]
+    [Arguments("tsquery", "'a' <-> ('b' | 'c') & 'd'")]
+    [Arguments("cidr", "10.0.0.0/8")]
+    [Arguments("cidr", "2001:db8::/32")]
+    [Arguments("cidr[]", "{10.0.0.0/8,NULL}")]
+    [Arguments("inet", "192.168.1.10")]
+    [Arguments("macaddr", "08:00:2b:01:02:03")]
+    [Arguments("macaddr[]", "{08:00:2b:01:02:03}")]
+    [Arguments("int4[]", "{{1,2,3},{4,5,6}}")]
+    [Arguments("int4[]", "{{1,NULL},{4,5}}")]
+    [Arguments("text[]", "{{{a,NULL},{\"c,d\",e}}}")]
+    [Arguments("timestamptz[]", "{{\"2024-01-01 00:00:00+00\"}}")]
+    [Arguments("bytea[]", "{\"\\\\x0102\",NULL}")]
+    [Arguments("varbit[]", "{101,0}")]
+    [Arguments("varbit", "10110")]
+    [Arguments("point", "(1.5,-2)")]
+    [Arguments("line", "{1,2,3}")]
+    [Arguments("lseg", "[(1,2),(3,4)]")]
+    [Arguments("box", "(3,4),(1,2)")]
+    [Arguments("path", "[(1,2),(3,4)]")]
+    [Arguments("path", "((1,2),(3,4))")]
+    [Arguments("polygon", "((1,2),(3,4),(5,0))")]
+    [Arguments("circle", "<(1,2),3>")]
+    [Arguments("point[]", "{\"(1,2)\",\"(3,4)\"}")]
+    [Arguments("hstore", "\"a\"=>\"1\", \"b\"=>NULL")]
+    [Arguments("pg_lsn", "16/B374D848")]
+    [Arguments("tid", "(1,2)")]
+    [Arguments("oidvector", "1 2")]
+    [Arguments("money", "$1.50")]
+    [Arguments("interval", "1 day 02:03:04")]
+    [Arguments("timetz", "01:02:03+05")]
+    [Arguments("jsonb", "{\"a\": [1, null]}")]
+    [Arguments("xml", "<a/>")]
+    public async Task Every_decoded_type_survives_a_spill(string type, string literal)
+    {
+        await PgExec.ExecuteAsync(pg.DataSource, "CREATE EXTENSION IF NOT EXISTS hstore", CancellationToken.None);
+        await using var dataSource = NpgsqlDataSource.Create(
+            pg.ConnectionString + ";Array Nullability Mode=PerInstance");
+        object value;
+        await using (var read = dataSource.CreateCommand($"SELECT @v::{type}"))
+        {
+            read.Parameters.AddWithValue("v", NpgsqlDbType.Unknown, literal);
+            value = (await read.ExecuteScalarAsync())!;
+        }
+
+        var copy = SpillCodec.Decode(SpillCodec.Encode(new RawChange
+        {
+            RelationId = 1, Schema = "public", TableName = "t", Action = ChangeAction.Insert,
+            NewValues = [new RawColumn { ColumnName = "v", Value = value }],
+        })).NewValues[0].Value;
+
+        copy.ShouldNotBeNull();
+        copy.GetType().ShouldBe(value.GetType());
+        await using var compare = dataSource.CreateCommand($"SELECT @copy::{type}::text, @v::{type}::text");
+        foreach (var (name, v) in new[] { ("copy", copy), ("v", value) })
+        {
+            compare.Parameters.Add(new NpgsqlParameter(name, v) { DataTypeName = type });
+        }
+        await using var reader = await compare.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        reader.GetString(0).ShouldBe(reader.GetString(1));
     }
 }

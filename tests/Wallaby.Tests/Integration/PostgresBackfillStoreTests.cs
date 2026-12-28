@@ -18,6 +18,54 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
     private static BackfillState State(string table, BackfillStatus status, string? cursorJson = null, long rows = 0)
         => new(table, status, "v1", rows, DateTimeOffset.UtcNow) { CursorJson = cursorJson };
 
+    private static async Task StartAsync(PostgresBackfillStore store, BackfillState state)
+        => (await store.TryStartAsync(
+            state, await store.GetAsync(state.TableQualifiedName, CancellationToken.None), CancellationToken.None))
+            .ShouldBeTrue();
+
+    [Test]
+    public async Task A_start_loses_to_a_change_made_since_the_row_was_read()
+    {
+        await EnsureSchemaAsync();
+        var store = new PostgresBackfillStore(pg.DataSource);
+        var table = UniqueTable("orders");
+        Task<bool> TryStartAsync(BackfillState? expected) => store.TryStartAsync(
+            State(table, BackfillStatus.InProgress), expected, CancellationToken.None);
+
+        await store.RequestAsync(table, purge: false, CancellationToken.None);
+        (await TryStartAsync(expected: null)).ShouldBeFalse();
+
+        var read = await store.GetAsync(table, CancellationToken.None);
+        await store.RequestAsync(table, purge: true, CancellationToken.None);
+        (await TryStartAsync(read)).ShouldBeFalse();
+        (await store.GetAsync(table, CancellationToken.None))!.Purge.ShouldBeTrue();
+
+        read = await store.GetAsync(table, CancellationToken.None);
+        await store.CancelRequestAsync(table, CancellationToken.None);
+        (await TryStartAsync(read)).ShouldBeFalse();
+        (await store.GetAsync(table, CancellationToken.None))!.Status.ShouldBe(BackfillStatus.Cancelled);
+
+        (await TryStartAsync(await store.GetAsync(table, CancellationToken.None))).ShouldBeTrue();
+    }
+
+    [Test]
+    public async Task Target_versions_round_trip()
+    {
+        await EnsureSchemaAsync();
+        var store = new PostgresBackfillStore(pg.DataSource);
+        var table = UniqueTable("orders");
+        var versions = new Dictionary<string, string?> { ["search/a"] = "v1", ["search/b"] = null };
+
+        await StartAsync(store, State(table, BackfillStatus.InProgress) with { TargetVersions = versions });
+        (await store.GetAsync(table, CancellationToken.None))!.TargetVersions.ShouldBe(versions, ignoreOrder: true);
+
+        await store.SetTargetsAsync(
+            table, ["search/a"], new Dictionary<string, string?> { ["search/a"] = "v2" }, CancellationToken.None);
+        var state = await store.GetAsync(table, CancellationToken.None);
+        state!.TargetVersions!["search/a"].ShouldBe("v2");
+        state.CompletedTargets.ShouldBe(["search/a"]);
+    }
+
     [Test]
     public async Task Progress_saves_do_not_overwrite_a_concurrent_request()
     {
@@ -25,7 +73,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var store = new PostgresBackfillStore(pg.DataSource);
         var table = UniqueTable("orders");
 
-        await store.SaveAsync(State(table, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress));
         await store.RequestAsync(table, purge: false, CancellationToken.None);
 
         // The running backfill keeps writing progress (including its final Completed) — all no-ops now.
@@ -47,7 +95,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var store = new PostgresBackfillStore(pg.DataSource);
         var table = UniqueTable("orders");
 
-        await store.SaveAsync(State(table, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress));
         await store.SaveProgressAsync(
             table, BackfillStatus.InProgress, """{"v":1}""", 42, CancellationToken.None);
 
@@ -72,7 +120,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var store = new PostgresBackfillStore(pg.DataSource);
         var table = UniqueTable("orders");
 
-        await store.SaveAsync(State(table, BackfillStatus.Completed), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.Completed));
 
         await store.RequestAsync(table, purge: false, CancellationToken.None);
 
@@ -119,7 +167,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         (await store.GetAsync(table, CancellationToken.None))!.Purge.ShouldBeTrue();
 
         // The scheduler's fresh-run transition clears it (Purge defaults false).
-        await store.SaveAsync(State(table, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress));
         (await store.GetAsync(table, CancellationToken.None))!.Purge.ShouldBeFalse();
     }
 
@@ -130,7 +178,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var store = new PostgresBackfillStore(pg.DataSource);
         var table = UniqueTable("orders");
 
-        await store.SaveAsync(State(table, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress));
 
         var first = await store.FailAsync(table, "IOException: boom", CancellationToken.None);
         var second = await store.FailAsync(table, "IOException: boom again", CancellationToken.None);
@@ -161,10 +209,10 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var store = new PostgresBackfillStore(pg.DataSource);
         var table = UniqueTable("orders");
 
-        await store.SaveAsync(State(table, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress));
         await store.FailAsync(table, "IOException: boom", CancellationToken.None);
 
-        await store.SaveAsync(State(table, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress));
 
         var state = await store.GetAsync(table, CancellationToken.None);
         state.ShouldNotBeNull();
@@ -222,7 +270,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var inProgress = UniqueTable("b");
 
         await store.RequestAsync(requested, purge: false, CancellationToken.None);
-        await store.SaveAsync(State(inProgress, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(inProgress, BackfillStatus.InProgress));
 
         // The shared database may hold requests from other tests, so assert membership, not equality.
         var listed = await store.ListRequestedAsync(CancellationToken.None);
@@ -255,7 +303,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var store = new PostgresBackfillStore(pg.DataSource);
         var running = UniqueTable("orders");
 
-        await store.SaveAsync(State(running, BackfillStatus.InProgress), CancellationToken.None);
+        await StartAsync(store, State(running, BackfillStatus.InProgress));
 
         (await store.CancelRequestAsync(running, CancellationToken.None)).ShouldBeFalse();
         (await store.GetAsync(running, CancellationToken.None))!.Status.ShouldBe(BackfillStatus.InProgress);
@@ -285,7 +333,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
         var table = UniqueTable("estimated");
         var before = DateTimeOffset.UtcNow.AddSeconds(-1);
 
-        await store.SaveAsync(State(table, BackfillStatus.InProgress) with { EstimatedRows = 1_000 }, CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress) with { EstimatedRows = 1_000 });
         await store.SaveProgressAsync(table, BackfillStatus.InProgress, """{"v":1}""", 250, CancellationToken.None);
 
         var state = (await store.GetAsync(table, CancellationToken.None)).ShouldNotBeNull();
@@ -296,7 +344,7 @@ public class PostgresBackfillStoreTests(PostgresFixture pg)
 
         // A later fresh run replaces both.
         await Task.Delay(20);
-        await store.SaveAsync(State(table, BackfillStatus.InProgress) with { EstimatedRows = null }, CancellationToken.None);
+        await StartAsync(store, State(table, BackfillStatus.InProgress) with { EstimatedRows = null });
         var restarted = (await store.GetAsync(table, CancellationToken.None)).ShouldNotBeNull();
         restarted.EstimatedRows.ShouldBeNull();
         restarted.StartedAt.ShouldNotBeNull().ShouldBeGreaterThan(state.StartedAt.Value);

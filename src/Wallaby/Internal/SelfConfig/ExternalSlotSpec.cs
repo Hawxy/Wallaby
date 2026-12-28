@@ -1,3 +1,5 @@
+using Wallaby.Providers;
+
 namespace Wallaby.Internal.SelfConfig;
 
 /// <summary>
@@ -11,7 +13,7 @@ namespace Wallaby.Internal.SelfConfig;
 internal sealed record ExternalSlotSpec(
     string SlotName,
     string PublicationName,
-    IReadOnlyList<(string Schema, string Table)> Tables);
+    IReadOnlyList<QualifiedTable> Tables);
 
 /// <summary>Per-external-slot outcome of a self-configuration run.</summary>
 /// <param name="SlotName">The external slot that was ensured.</param>

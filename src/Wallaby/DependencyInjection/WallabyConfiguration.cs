@@ -96,7 +96,7 @@ internal sealed class ExternalSlotRegistration
     public string ResolvedPublicationName => string.IsNullOrWhiteSpace(PublicationName) ? $"{SlotName}_pub" : PublicationName;
 
     /// <summary>Tables declared by schema-qualified name.</summary>
-    public List<(string Schema, string Table)> TableNames { get; } = [];
+    public List<QualifiedTable> TableNames { get; } = [];
 
     /// <summary>Tables declared by entity CLR type, resolved against the storage provider's model at startup.</summary>
     public List<Type> EntityTypes { get; } = [];
@@ -105,7 +105,7 @@ internal sealed class ExternalSlotRegistration
     public bool AllEntities { get; set; }
 
     /// <summary>Tables excluded by schema-qualified name from the <see cref="AllEntities"/> set.</summary>
-    public List<(string Schema, string Table)> ExcludedTableNames { get; } = [];
+    public List<QualifiedTable> ExcludedTableNames { get; } = [];
 
     /// <summary>Tables excluded by entity CLR type from the <see cref="AllEntities"/> set.</summary>
     public List<Type> ExcludedEntityTypes { get; } = [];

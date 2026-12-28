@@ -74,7 +74,7 @@ internal sealed class LeaderSession(
         // bootstrap reconciles to it, and the watcher bounces the session when the flag flips, so a flip
         // between here and the watcher's first read cannot be missed.
         var controlRow = await controlStore.ReadAsync(ct);
-        if (controlRow is not null && controlRow.State != ControlContract.StateRunning)
+        if (controlRow is { IsRunning: false })
         {
             return LeaderSessionOutcome.SuspendRequested;
         }
@@ -117,12 +117,12 @@ internal sealed class LeaderSession(
             replicationConnectionString, options.SlotName, options.PublicationName, spill,
             options.Advanced.MaxBufferedChangesPerTransaction, components.Model, instrumentation);
         var changeEventFactory = new ChangeEventFactory(
-            components.Materializer, components.Reselector, _logger, instrumentation);
+            components.Materializer, components.Model, components.Reselector, _logger, instrumentation);
         var pipeline = new WallabyPipeline(
             stream, changeEventFactory, components.Router, components.Dispatcher, components.Checkpoints,
-            options.SlotName, _logger, options.MaxBatchSize, options.Advanced.KeepaliveInterval, components.Coordinator,
-            components.DependentResolver, components.FanoutQueue, instrumentation, status,
-            options.Advanced.MaxTransactionsPerBatch, components.BackfillStore);
+            options.SlotName, _logger, options.MaxBatchSize, options.Advanced.KeepaliveInterval,
+            options.Advanced.MaxTransactionsPerBatch, components.Coordinator, components.BackfillStore,
+            components.DependentResolver, instrumentation, status);
 
         var scheduler = new BackfillScheduler(
             components.BackfillTables, components.BackfillStore, components.Coordinator,
@@ -238,11 +238,15 @@ internal sealed class LeaderSession(
             var selfConfig = await components.SelfConfigurator.EnsureConfiguredAsync(
                 components.Model, ct, widenPublications);
             await RepairSlotGapAsync(selfConfig, ct);
+            if (selfConfig.SlotRecreated)
+            {
+                await SlotProvisioner.ConfirmRecreationAsync(dataSource.Source, options.SlotName, ct);
+            }
             await InitializeSinksAsync(ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            bootstrap?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            bootstrap.Fail(ex);
             throw;
         }
     }

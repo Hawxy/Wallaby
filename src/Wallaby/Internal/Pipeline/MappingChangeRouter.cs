@@ -12,7 +12,8 @@ namespace Wallaby.Internal.Pipeline;
 /// mapping then runs its transform over the non-delete changes, <em>sub-grouped by scope key</em> (e.g. tenant)
 /// so each invocation gets a same-scope enrichment session and only that scope's changes. A missing or null
 /// document becomes a deletion. Deletes are routed directly by key (no transform), but still resolve their
-/// scope key so a scoped destination is honored. Records are emitted in commit order, one per
+/// scope key so a scoped destination is honored. A document the batch's rows moved away from (their custom id
+/// or scoped destination changed) is deleted. Records are emitted in commit order, one per
 /// (destination, document id), the latest change winning.
 /// </summary>
 internal sealed class MappingChangeRouter : IChangeRouter
@@ -46,13 +47,72 @@ internal sealed class MappingChangeRouter : IChangeRouter
             foreach (var mapping in mappings)
             {
                 var upserts = await TransformAsync(mapping, final, sessions, ct);
-                var records = final.ConvertAll(change => ToRecord(mapping, change, upserts));
+                var records = new List<RoutedDocument>(final.Count);
+                foreach (var change in final)
+                {
+                    if (ToRecord(mapping, change, upserts) is { } record)
+                    {
+                        records.Add(record);
+                    }
+                }
 
                 // A custom document id can be shared by several source rows.
-                routed.AddRange(KeepLast(records, r => (r.Record.Destination, r.Record.DocumentId)));
+                var kept = KeepLast(records, r => (r.Record.Destination, r.Record.DocumentId));
+                if (mapping.HasMutableIdentity)
+                {
+                    AddAbandoned(mapping, group, kept, routed);
+                }
+                routed.AddRange(kept);
             }
         }
         return routed;
+    }
+
+    /// <summary>
+    /// Adds a deletion for every document the batch's rows were delivered under before and no longer are.
+    /// Every change counts, not just the last per key: a row can move twice, or be deleted and reinserted.
+    /// </summary>
+    private static void AddAbandoned(
+        EntityMapping mapping, IReadOnlyList<ChangeEvent> group, List<RoutedDocument> kept, List<RoutedDocument> routed)
+    {
+        HashSet<(string?, string)>? handled = null;
+        foreach (var change in group)
+        {
+            if (change.Action == ChangeAction.Delete)
+            {
+                Abandon(change, () => change);
+            }
+            if (change.ReplacedRow is { } replaced)
+            {
+                Abandon(change, () => replaced.Value);
+            }
+        }
+
+        void Abandon(ChangeEvent change, Func<ChangeEvent?> oldRow)
+        {
+            string? destination;
+            string documentId;
+            try
+            {
+                if (oldRow() is not { } old)
+                {
+                    return;
+                }
+                destination = mapping.ResolveDestination(mapping.GetScopeKey(old));
+                documentId = mapping.GetDocumentId(old);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return; // a row without a computable identity was never delivered
+            }
+
+            handled ??= kept.Select(r => (r.Record.Destination, r.Record.DocumentId)).ToHashSet();
+            if (handled.Add((destination, documentId)))
+            {
+                routed.Add(new RoutedDocument(mapping.SinkName, new SinkRecord(
+                    destination, documentId, Document: null, IsDeletion: true, change.Metadata)));
+            }
+        }
     }
 
     /// <summary>
@@ -126,9 +186,9 @@ internal sealed class MappingChangeRouter : IChangeRouter
 
     /// <summary>
     /// The record for one final change: an upsert of its transformed document, or a deletion when the change
-    /// is a delete or the transform produced no document.
+    /// is a delete or the transform produced no document. Null for a replaced row that was never delivered.
     /// </summary>
-    private static RoutedDocument ToRecord(
+    private static RoutedDocument? ToRecord(
         EntityMapping mapping, ChangeEvent change,
         Dictionary<DocumentKey, (string? Destination, WallabyDocument? Document)> upserts)
     {
@@ -141,6 +201,10 @@ internal sealed class MappingChangeRouter : IChangeRouter
         try
         {
             return Record(mapping, change, mapping.ResolveDestination(mapping.GetScopeKey(change)), document: null);
+        }
+        catch (Exception ex) when (change.IsReplacedRow && ex is not OperationCanceledException)
+        {
+            return null; // the old row had no computable identity; the update itself routes under the new key
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

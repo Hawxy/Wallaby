@@ -18,14 +18,13 @@ namespace Wallaby.Providers.EntityFrameworkCore.Internal;
 /// </summary>
 internal sealed class EntityMaterializer : IRowMaterializer
 {
-    private readonly Dictionary<(string Schema, string Table), EntityPlan> _plans;
+    private readonly Dictionary<QualifiedTable, EntityPlan> _plans = [];
 
     public EntityMaterializer(
         IModel model,
         IReadOnlyDictionary<string, IReadOnlySet<string>>? consumedProperties = null,
         IReadOnlyCollection<Type>? capturedTypes = null)
     {
-        _plans = new Dictionary<(string, string), EntityPlan>();
         foreach (var entityType in model.GetEntityTypes())
         {
             if (entityType.IsOwned()) continue;
@@ -34,9 +33,10 @@ internal sealed class EntityMaterializer : IRowMaterializer
             if (entityType.FindPrimaryKey() is null) continue;
 
             var schema = entityType.GetSchema() ?? "public";
-            if (_plans.ContainsKey((schema, table))) continue; // de-dup shared tables (TPH)
+            var name = new QualifiedTable(schema, table);
+            if (_plans.ContainsKey(name)) continue; // de-dup shared tables (TPH)
 
-            _plans[(schema, table)] = EntityPlanBuilder.Build(
+            _plans[name] = EntityPlanBuilder.Build(
                 entityType, table, consumedProperties?.GetValueOrDefault(entityType.Name),
                 strict: capturedTypes?.Contains(entityType.ClrType) == true);
         }
@@ -45,7 +45,7 @@ internal sealed class EntityMaterializer : IRowMaterializer
     /// <summary>Materialize a change. Returns false when the change's table is not part of the model.</summary>
     public bool TryMaterialize(RawChange change, [NotNullWhen(true)] out MaterializedRow? row)
     {
-        if (!_plans.TryGetValue((change.Schema, change.TableName), out var plan))
+        if (!_plans.TryGetValue(new(change.Schema, change.TableName), out var plan))
         {
             row = null;
             return false;
@@ -64,7 +64,7 @@ internal sealed class EntityMaterializer : IRowMaterializer
             if (!plan.ColumnsByName.TryGetValue(column.ColumnName, out var columnPlan)) continue;
 
             var value = column.IsUnchangedToast ? ResolveUnchangedToast(change, column.ColumnName) : column.Value;
-            var modelValue = ToModelValue(value, columnPlan.ClrType, columnPlan.Converter);
+            var modelValue = ToModelValue(value, columnPlan);
             slots[columnPlan.Slot] = modelValue;
             present[columnPlan.Slot] = true;
             record[columnPlan.PropertyName] = modelValue;
@@ -155,11 +155,13 @@ internal sealed class EntityMaterializer : IRowMaterializer
             "https://wallabycdc.net/providers/entity-framework-core/#replica-identity-in-migrations");
     }
 
-    private static object? ToModelValue(object? rawValue, Type modelClrType, ValueConverter? converter)
+    private static object? ToModelValue(object? rawValue, ColumnPlan plan)
     {
-        if (converter is null)
+        if (plan.Converter is not { } converter)
         {
-            return ValueCoercion.ToClr(rawValue, modelClrType);
+            return rawValue is string label && plan.EnumLabels?.GetValueOrDefault(label) is { } member
+                ? member
+                : ValueCoercion.ToClr(rawValue, plan.ClrType);
         }
 
         if (rawValue is null)
@@ -183,7 +185,7 @@ internal sealed class EntityMaterializer : IRowMaterializer
             if (column.IsUnchangedToast) continue;
             if (!plan.ColumnsByName.TryGetValue(column.ColumnName, out var columnPlan)) continue;
 
-            var oldValue = ToModelValue(column.Value, columnPlan.ClrType, columnPlan.Converter);
+            var oldValue = ToModelValue(column.Value, columnPlan);
             var hasNew = newRecord.TryGetValue(columnPlan.PropertyName, out var newValue);
             if (!hasNew || !Equals(oldValue, newValue))
             {

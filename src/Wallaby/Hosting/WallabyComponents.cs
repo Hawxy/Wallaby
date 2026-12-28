@@ -64,10 +64,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
 
         var sinks = config.Sinks.ToDictionary(s => s.Name, s => s.Factory(services));
         var mappings = new List<EntityMapping>();
-        // Backfill state is per table: a table mapped to several sinks appears once, with the composite
-        // of its mappings' declared versions as the version key and every mapping's (sink, destination)
-        // pair as a purge target.
-        var backfillByTable = new Dictionary<string, BackfillTableAccumulator>(StringComparer.Ordinal);
+        var backfillMappings = new List<(CapturedTable Table, BackfillMapping Mapping)>();
         foreach (var sink in config.Sinks)
         {
             var instance = sinks[sink.Name];
@@ -80,33 +77,26 @@ internal sealed class WallabyComponents : IAsyncDisposable
 
                 mappings.Add(CreateMapping(sink.Name, registration, providers, services));
 
-                if (!backfillByTable.TryGetValue(captured.QualifiedName, out var entry))
-                {
-                    backfillByTable[captured.QualifiedName] = entry = new BackfillTableAccumulator(captured);
-                }
-                if (registration.BackfillVersion is not null)
-                {
-                    entry.Versions.Add(registration.BackfillVersion);
-                }
-                entry.PurgeOnVersionChange |= registration.PurgeOnBackfillVersionChange;
-                entry.Targets.Add(new SinkPurgeTarget(
+                var target = new SinkPurgeTarget(
                     sink.Name, SinkDestinations.Resolve(instance, registration.Destination),
-                    registration.DestinationSelector is not null));
+                    Scoped: registration.DestinationSelector is not null);
+                backfillMappings.Add((captured, new BackfillMapping(
+                    target, registration.BackfillVersion, registration.PurgeOnBackfillVersionChange)));
             }
         }
-        var backfillTables = backfillByTable.Values
-            .Select(v => new BackfillTable(
-                v.Table, BackfillVersioning.Compose(v.Versions), v.PurgeOnVersionChange,
-                // Record equality dedupes: two mappings on the same sink+destination purge once.
-                v.Targets.Distinct().ToArray()))
+        // Backfill state is per table, so a table mapped to several sinks appears once.
+        var backfillTables = backfillMappings
+            .GroupBy(m => m.Table.QualifiedName, StringComparer.Ordinal)
+            .Select(g => BackfillTable.FromMappings(g.First().Table, [.. g.Select(m => m.Mapping)]))
             .ToList();
 
         var backfillStore = new PostgresBackfillStore(dataSource.Source);
         var checkpointsDirect = new PostgresCheckpointStore(dataSource.Source);
-        var dependentResolver = model.HasFanout
+        var fanoutQueue = model.HasFanout ? new PostgresFanoutQueueStore(dataSource.Source) : null;
+        var dependentResolver = fanoutQueue is not null
             ? new DependentChangeResolver(
-                dataSource.Source, model, instrumentation, options.Advanced.MaxFanoutKeysPerTransaction,
-                logger: logger)
+                dataSource.Source, model, fanoutQueue.EnqueueAsync, instrumentation,
+                options.Advanced.MaxFanoutKeysPerTransaction, logger: logger)
             : null;
 
         return new WallabyComponents
@@ -142,7 +132,7 @@ internal sealed class WallabyComponents : IAsyncDisposable
             CheckpointsDirect = checkpointsDirect,
             BackfillStore = backfillStore,
             DependentResolver = dependentResolver,
-            FanoutQueue = dependentResolver is not null ? new PostgresFanoutQueueStore(dataSource.Source) : null,
+            FanoutQueue = fanoutQueue,
             Reselector = options.ReselectUnavailableValues ? new RowReselector(dataSource.Source, model) : null,
             BackfillTables = backfillTables,
         };
@@ -165,14 +155,6 @@ internal sealed class WallabyComponents : IAsyncDisposable
 
     /// <summary>Sinks are materialized once per host, so they are disposed here rather than per leader session.</summary>
     public ValueTask DisposeAsync() => SinkDisposal.DisposeAllAsync(Sinks.Values, Logger);
-
-    private sealed class BackfillTableAccumulator(CapturedTable table)
-    {
-        public CapturedTable Table { get; } = table;
-        public List<string> Versions { get; } = [];
-        public bool PurgeOnVersionChange { get; set; }
-        public List<SinkPurgeTarget> Targets { get; } = [];
-    }
 }
 
 internal static partial class WallabyComponentsLog

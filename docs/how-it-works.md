@@ -50,6 +50,9 @@ node becomes leader, it compares that checkpoint with the slot's consistent poin
   LSN is treated as a gap rather than misread as continuity.
 - **Slot invalidated (`wal_status = lost`).** Wallaby drops and recreates the slot, then treats it as a gap.
 
+Before it recreates a slot, Wallaby marks that in the registry and only clears the mark once the repair is
+queued. A leader that dies in between leaves the mark behind, so the next one still repairs the gap.
+
 **Repair.** Wallaby logs an error naming the missed LSN range and marks every mapped table for
 [re-backfill](/backfill), converging the sinks. Duplicates from the re-snapshot are harmless because
 sinks upsert by id.

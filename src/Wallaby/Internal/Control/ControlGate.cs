@@ -33,82 +33,71 @@ internal sealed class ControlGate(
     /// </summary>
     public async Task<ControlRow?> WaitUntilRunningAsync(CancellationToken ct)
     {
-        INotifySubscription? subscription = null;
+        await using var subscription = control.Subscribe();
+        ControlRow? observed = null;
         var idling = false;
-        try
-        {
-            while (true)
+        await RetryLoop.RunAsync(
+            async token =>
             {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    var (gate, row) = await ControlGateEvaluator.EvaluateAsync(
-                        control, options.Suspended, options.SuspensionReason, logger, ct);
-                    status.SetPublicationsWidened(row?.PublicationsWidened ?? false, row?.WidenedAt);
+                var (gate, row) = await ControlGateEvaluator.EvaluateAsync(
+                    control, options.Suspended, options.SuspensionReason, logger, token);
+                status.SetPublicationsWidened(row?.PublicationsWidened ?? false, row?.WidenedAt);
 
-                    switch (gate)
-                    {
-                        case ControlGateAction.Proceed:
-                            if (idling)
-                            {
-                                logger.SuspensionEnded(lockKey);
-                            }
-                            return row;
-
-                        case ControlGateAction.Finalize:
-                            idling = false;
-                            await using (var lease = await clusterLock.TryAcquireAsync(lockKey, ct))
-                            {
-                                if (lease is not null)
-                                {
-                                    await FinalizeSuspensionAsync(ct);
-                                    continue;
-                                }
-                            }
-                            // Another node is finalizing; check back shortly.
-                            await DelayAsync(options.Advanced.StandbyRetryInterval, ct);
-                            continue;
-
-                        default: // Idle
-                            if (!idling)
-                            {
-                                idling = true;
-                                status.EnterSuspended(row?.RequestedAt ?? row?.SuspendedAt, row?.Reason);
-                                if (!options.Suspended && row?.Origin == ControlContract.OriginConfiguration)
-                                {
-                                    // Not "suspended until an explicit resume": this node resumes itself once
-                                    // the flag-carrying nodes' assertion heartbeat goes stale.
-                                    logger.SuspendedAwaitingGrace(lockKey);
-                                }
-                                else
-                                {
-                                    logger.Suspended(lockKey);
-                                }
-                            }
-                            subscription ??= control.Subscribe();
-                            await subscription.WaitAsync(options.Advanced.ControlPollInterval, ct);
-                            continue;
-                    }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                switch (gate)
                 {
-                    throw;
+                    case ControlGateAction.Proceed:
+                        if (idling)
+                        {
+                            logger.SuspensionEnded(lockKey);
+                        }
+                        observed = row;
+                        return LoopStep.Done;
+
+                    case ControlGateAction.Finalize:
+                        idling = false;
+                        await using (var lease = await clusterLock.TryAcquireAsync(lockKey, token))
+                        {
+                            if (lease is not null)
+                            {
+                                await FinalizeSuspensionAsync(token);
+                                return LoopStep.Continue;
+                            }
+                        }
+                        // Another node is finalizing; check back shortly.
+                        await RetryLoop.PauseAsync(options.Advanced.StandbyRetryInterval, token);
+                        return LoopStep.Continue;
+
+                    default: // Idle
+                        if (!idling)
+                        {
+                            idling = true;
+                            status.EnterSuspended(row?.RequestedAt ?? row?.SuspendedAt, row?.Reason);
+                            if (!options.Suspended && row?.Origin == ControlContract.OriginConfiguration)
+                            {
+                                // Not "suspended until an explicit resume": this node resumes itself once
+                                // the flag-carrying nodes' assertion heartbeat goes stale.
+                                logger.SuspendedAwaitingGrace(lockKey);
+                            }
+                            else
+                            {
+                                logger.Suspended(lockKey);
+                            }
+                        }
+                        await subscription.WaitAsync(options.Advanced.ControlPollInterval, token);
+                        return LoopStep.Continue;
                 }
-                catch (Exception ex)
-                {
-                    // The LISTEN connection is equally unreachable, so WaitAsync would return at once; pace here.
-                    logger.ControlReadFailed(ex);
-                    await DelayAsync(options.Advanced.ControlPollInterval, ct);
-                }
-            }
-        }
-        finally
-        {
-            if (subscription is not null)
-            {
-                await subscription.DisposeAsync();
-            }
-        }
+            },
+            PaceFailedRead,
+            ct);
+        ct.ThrowIfCancellationRequested();
+        return observed;
+    }
+
+    // The LISTEN connection is equally unreachable, so WaitAsync would return at once; pace on the interval.
+    private TimeSpan PaceFailedRead(Exception ex)
+    {
+        logger.ControlReadFailed(ex);
+        return options.Advanced.ControlPollInterval;
     }
 
     /// <summary>
@@ -130,34 +119,20 @@ internal sealed class ControlGate(
     public async Task WaitForChangeAsync(ControlRow? snapshot, CancellationToken ct)
     {
         await using var subscription = control.Subscribe();
-        while (true)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
+        await RetryLoop.RunAsync(
+            async token =>
             {
-                if (!Equals(await control.ReadAsync(ct), snapshot))
+                if (!Equals(await control.ReadAsync(token), snapshot))
                 {
-                    return;
+                    return LoopStep.Done;
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                logger.ControlReadFailed(ex);
-                await DelayAsync(options.Advanced.ControlPollInterval, ct);
-                continue;
-            }
-
-            await subscription.WaitAsync(options.Advanced.ControlPollInterval, ct);
-        }
+                await subscription.WaitAsync(options.Advanced.ControlPollInterval, token);
+                return LoopStep.Continue;
+            },
+            PaceFailedRead,
+            ct);
+        ct.ThrowIfCancellationRequested();
     }
-
-    private static Task DelayAsync(TimeSpan delay, CancellationToken ct)
-        // A non-positive value (reachable via post-validation configuration) would throw or spin; floor it.
-        => Task.Delay(delay <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : delay, ct);
 }
 
 internal static partial class ControlGateLog

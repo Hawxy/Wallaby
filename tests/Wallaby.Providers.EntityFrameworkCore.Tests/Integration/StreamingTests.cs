@@ -71,6 +71,17 @@ public class StreamingTests
         var streamedTxn = activities.All("transaction.process")
             .Last(a => Equals(a.GetTagItem("wallaby.txn.streamed"), true));
         ((int)streamedTxn.GetTagItem("wallaby.spill.rows")!).ShouldBe(count);
+
+        // A streamed transaction that moves every row to a new primary key deletes every old document.
+        var oldIds = Ids(deleted: false);
+        await harness.Db.UpdateProductsAsync("\"Id\" = \"Id\" + 1000000", [.. oldIds.Select(int.Parse)]);
+        await harness.RunUntilAsync(() => Ids(deleted: true).Count >= count, timeout: TimeSpan.FromSeconds(90));
+
+        Ids(deleted: true).SetEquals(oldIds).ShouldBeTrue();
+        Ids(deleted: false).Count.ShouldBe(count * 2);
+
+        HashSet<string> Ids(bool deleted)
+            => capture.For("products").Where(r => r.IsDeletion == deleted).Select(r => r.DocumentId).ToHashSet();
     }
 
     [Test]

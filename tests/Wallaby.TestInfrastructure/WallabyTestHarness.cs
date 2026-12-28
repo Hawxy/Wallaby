@@ -37,6 +37,7 @@ namespace Wallaby.TestInfrastructure;
 public sealed class WallabyTestHarness : IAsyncDisposable
 {
     private readonly NpgsqlDataSource _dataSource;
+    private readonly WallabyStatus _status = new();
     private readonly IWallabyModelProvider _modelProvider;
     private readonly Dictionary<string, ISink> _sinks = [];
     private readonly List<EntityMapping> _mappings = [];
@@ -300,20 +301,20 @@ public sealed class WallabyTestHarness : IAsyncDisposable
                 Instrumentation);
         }
 
-        _dependentResolver = _model!.HasFanout
+        _fanoutQueue = _model!.HasFanout ? new PostgresFanoutQueueStore(_dataSource) : null;
+        _dependentResolver = _fanoutQueue is not null
             ? new DependentChangeResolver(
-                _dataSource, _model, Instrumentation, MaxFanoutKeysPerTransaction, FanoutChunkSize)
+                _dataSource, _model, _fanoutQueue.EnqueueAsync, Instrumentation, MaxFanoutKeysPerTransaction,
+                FanoutChunkSize)
             : null;
-        _fanoutQueue = _dependentResolver is not null ? new PostgresFanoutQueueStore(_dataSource) : null;
 
         var reselector = ReselectUnavailableValues ? new RowReselector(_dataSource, _model!) : null;
         _pipeline = new WallabyPipeline(
-            _stream, new ChangeEventFactory(_materializer!, reselector, NullLogger.Instance, Instrumentation),
+            _stream, new ChangeEventFactory(_materializer!, _model!, reselector, NullLogger.Instance, Instrumentation),
             router, new SinkDispatcher(_sinks, NullLogger.Instance, Instrumentation, SinkRetry),
             new PostgresCheckpointStore(_dataSource), Names.Slot, NullLogger.Instance,
-            MaxBatchSize, KeepaliveInterval, _coordinator, _dependentResolver, _fanoutQueue, Instrumentation,
-            maxTransactionsPerBatch: MaxTransactionsPerBatch,
-            backfillStore: new PostgresBackfillStore(_dataSource));
+            MaxBatchSize, KeepaliveInterval, MaxTransactionsPerBatch, _coordinator,
+            new PostgresBackfillStore(_dataSource), _dependentResolver, Instrumentation, _status);
 
         // Mirror the production lifecycle: run one-time sink setup before streaming begins.
         foreach (var sink in _sinks.Values)
@@ -406,7 +407,8 @@ public sealed class WallabyTestHarness : IAsyncDisposable
         return new BackfillScheduler(
             tables, new PostgresBackfillStore(_dataSource), _coordinator,
             new SinkPurgeRunner(_sinks, Instrumentation, NullLogger.Instance),
-            new BackfillSchedulerOptions(), NullLogger.Instance);
+            new BackfillSchedulerOptions(), NullLogger.Instance, _status,
+            new PostgresBackfillRowEstimator(_dataSource, NullLogger.Instance));
     }
 
     // Broadcast routes every change to every sink under its default destination; mapping mode mirrors

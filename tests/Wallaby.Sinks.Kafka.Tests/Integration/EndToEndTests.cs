@@ -74,7 +74,7 @@ public class EndToEndTests(TestModelPostgresFixture pg, KafkaFixture kafka)
         // Consume the upsert before deleting: the router collapses same-key changes within one
         // coalesced batch to their final action, so an insert+delete landing in a single batch
         // delivers only the tombstone.
-        var upserts = await ConsumeAsync(topic, count: 1);
+        var upserts = await ConsumeAsync(topic, id.ToString(), count: 1);
         upserts.Count.ShouldBe(1);
 
         var upsert = upserts[0];
@@ -89,7 +89,7 @@ public class EndToEndTests(TestModelPostgresFixture pg, KafkaFixture kafka)
 
         await Db.DeleteProductAsync(id);
 
-        var messages = await ConsumeAsync(topic, count: 2);
+        var messages = await ConsumeAsync(topic, id.ToString(), count: 2);
         messages.Count.ShouldBe(2);
 
         var tombstone = messages[1];
@@ -113,7 +113,7 @@ public class EndToEndTests(TestModelPostgresFixture pg, KafkaFixture kafka)
 
         var categoryId = await Db.AddCategoryAsync();
         var id = await Db.AddProductAsync(categoryId, $"cfg_{names.Suffix}");
-        (await ConsumeAsync(topic, count: 1)).Count.ShouldBe(1);
+        (await ConsumeAsync(topic, id.ToString(), count: 1)).Count.ShouldBe(1);
 
         await using var admin = DekafKafka.CreateAdminClient()
             .WithBootstrapServers(kafka.BootstrapServers)
@@ -148,7 +148,9 @@ public class EndToEndTests(TestModelPostgresFixture pg, KafkaFixture kafka)
 
     private sealed record ConsumedMessage(string? Key, byte[]? Value, IReadOnlyDictionary<string, string?> Headers);
 
-    private async Task<List<ConsumedMessage>> ConsumeAsync(string topic, int count)
+    // Reads only the given key: the tests share a database, so the initial backfill also delivers rows
+    // that other tests left behind.
+    private async Task<List<ConsumedMessage>> ConsumeAsync(string topic, string key, int count)
     {
         await using var consumer = await DekafKafka.CreateConsumer<string, byte[]>()
             .WithBootstrapServers(kafka.BootstrapServers)
@@ -166,7 +168,7 @@ public class EndToEndTests(TestModelPostgresFixture pg, KafkaFixture kafka)
         while (results.Count < count && DateTime.UtcNow < deadline)
         {
             var result = await consumer.ConsumeOneAsync(TimeSpan.FromMilliseconds(500));
-            if (result is { } message)
+            if (result is { } message && message.Key == key)
             {
                 // Headers are a lazy view over the pooled fetch batch; snapshot everything before the
                 // next poll invalidates them.

@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using Microsoft.EntityFrameworkCore;
 using Wallaby.Providers.EntityFrameworkCore.Internal;
 using Wallaby.Internal.SelfConfig;
 using Wallaby.Providers;
@@ -141,5 +142,37 @@ public class EfCoreCaptureModelBuilderTests
         var model = EfCoreCaptureModelBuilder.Build(ctx.Model, spec);
 
         model.FindByClrType(typeof(Product))!.RequiresFullReplicaIdentity.ShouldBeTrue();
+    }
+
+    [Test]
+    public void Converted_columns_carry_their_stored_type()
+    {
+        using var ctx = new TicketContext(new DbContextOptionsBuilder<TicketContext>()
+            .UseNpgsql("Host=localhost;Database=model_only").Options);
+
+        var ticket = EfCoreCaptureModelBuilder.Build(ctx.Model, Declared(typeof(Ticket)))
+            .FindByClrType(typeof(Ticket))!;
+
+        ticket.PrimaryKey[0].ClrType.ShouldBe(typeof(TicketId));
+        ticket.PrimaryKey[0].ProviderClrType.ShouldBe(typeof(Guid));
+        ticket.Columns.Single(c => c.PropertyName == "Name").ProviderClrType.ShouldBe(typeof(string));
+    }
+
+    private readonly record struct TicketId(Guid Value);
+
+    private sealed class Ticket
+    {
+        public TicketId Id { get; set; }
+        public string Name { get; set; } = "";
+    }
+
+    private sealed class TicketContext(DbContextOptions<TicketContext> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+            => modelBuilder.Entity<Ticket>(b =>
+            {
+                b.ToTable("tickets");
+                b.Property(t => t.Id).HasConversion(id => id.Value, value => new TicketId(value));
+            });
     }
 }

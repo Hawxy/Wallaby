@@ -25,18 +25,7 @@ internal static class ExternalSlotResolver
         var specs = new List<ExternalSlotSpec>(registrations.Count);
         foreach (var registration in registrations)
         {
-            var tables = new List<(string Schema, string Table)>();
-            var seen = new HashSet<(string, string)>();
-            var declared = new HashSet<(string, string)>();
-
-            void Add(string schema, string table)
-            {
-                if (seen.Add((schema, table)))
-                {
-                    tables.Add((schema, table));
-                }
-            }
-
+            var modeled = new List<QualifiedTable>();
             if (registration.AllEntities)
             {
                 if (modelProviders.Count == 0)
@@ -48,49 +37,35 @@ internal static class ExternalSlotResolver
                 }
                 foreach (var (_, provider) in modelProviders)
                 {
-                    foreach (var table in provider.ResolveAllTables())
-                    {
-                        Add(table.Schema, table.Table);
-                    }
+                    modeled.AddRange(provider.ResolveAllTables());
                 }
             }
 
-            foreach (var (schema, table) in registration.TableNames)
-            {
-                Add(schema, table);
-                declared.Add((schema, table));
-            }
-
-            foreach (var entityClrType in registration.EntityTypes)
-            {
-                var table = ResolveEntityTable(registration.SlotName, entityClrType, modelProviders, ForEntity);
-                Add(table.Schema, table.Table);
-                declared.Add((table.Schema, table.Table));
-            }
+            var declared = registration.TableNames
+                .Concat(registration.EntityTypes.Select(
+                    type => ResolveEntityTable(registration.SlotName, type, modelProviders, ForEntity)))
+                .ToList();
+            var tables = modeled.Concat(declared).Distinct().ToList();
 
             var exclusions = registration.ExcludedTableNames
-                .Concat(registration.ExcludedEntityTypes.Select(type =>
-                {
-                    var table = ResolveEntityTable(registration.SlotName, type, modelProviders, Except);
-                    return (table.Schema, table.Table);
-                }));
-            foreach (var (schema, table) in exclusions)
+                .Concat(registration.ExcludedEntityTypes.Select(
+                    type => ResolveEntityTable(registration.SlotName, type, modelProviders, Except)));
+            foreach (var excluded in exclusions)
             {
-                if (declared.Contains((schema, table)))
+                if (declared.Contains(excluded))
                 {
                     throw new WallabyConfigurationException(
-                        $"AddExternalSlot(\"{registration.SlotName}\").Except(...) excludes '{schema}.{table}', which the " +
+                        $"AddExternalSlot(\"{registration.SlotName}\").Except(...) excludes '{excluded.QualifiedName}', which the " +
                         "slot also declares via ForTable(...) or ForEntity<T>().");
                 }
-                if (!seen.Remove((schema, table)))
+                if (!tables.Remove(excluded))
                 {
-                    var elsewhere = tables.Where(t => t.Table == table).Select(t => $"'{t.Schema}.{t.Table}'").ToList();
+                    var elsewhere = tables.Where(t => t.Table == excluded.Table).Select(t => $"'{t.QualifiedName}'").ToList();
                     var hint = elsewhere.Count > 0 ? $" Did you mean {string.Join(" or ", elsewhere)}?" : "";
                     throw new WallabyConfigurationException(
-                        $"AddExternalSlot(\"{registration.SlotName}\").Except(...) excludes '{schema}.{table}', which no " +
+                        $"AddExternalSlot(\"{registration.SlotName}\").Except(...) excludes '{excluded.QualifiedName}', which no " +
                         $"registered storage provider models (names are case-sensitive).{hint}");
                 }
-                tables.Remove((schema, table));
             }
 
             if (tables.Count == 0)

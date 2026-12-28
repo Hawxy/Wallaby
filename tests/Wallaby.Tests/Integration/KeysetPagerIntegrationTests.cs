@@ -116,10 +116,11 @@ public class KeysetPagerIntegrationTests(PostgresFixture pg)
         chunk.Rows[1].NewValues!.Single(c => c.ColumnName == "body").Value.ShouldBeNull();
     }
 
-    private async Task<List<int>> ReadAllIdsAsync(CapturedTable table, IReadOnlyList<KeysetFilter> filters, int chunkSize)
+    private async Task<List<int>> ReadAllIdsAsync(
+        CapturedTable table, IReadOnlyList<KeysetFilter?> filters, int chunkSize, NpgsqlDataSource? dataSource = null)
     {
         var ids = new List<int>();
-        await using var connection = await pg.DataSource.OpenConnectionAsync();
+        await using var connection = await (dataSource ?? pg.DataSource).OpenConnectionAsync();
         foreach (var filter in filters)
         {
             var pager = new KeysetPager(table, filter);
@@ -160,5 +161,62 @@ public class KeysetPagerIntegrationTests(PostgresFixture pg)
             Columns = columns,
             PrimaryKey = [id],
         };
+    }
+
+    // Text-like key types order and compare by their own rules, so a cursor or lookup sent as text would
+    // skip rows (citext) or fail (enum). Auto-prepare reuses the statement across pages.
+    [Test]
+    [Arguments("wallaby_mood", "'sad', 'ok', 'happy', 'a \"b\\c'")]
+    [Arguments("citext", "'b', 'A', 'c', 'D'")]
+    [Arguments("char(4)", "'b', 'a', 'cc', 'dddd'")]
+    [Arguments("varchar(10)", "'b', 'a', 'c,d', '{e}'")]
+    public async Task Text_like_keys_page_and_filter_by_the_column_type(string type, string values)
+    {
+        await PgExec.ExecuteAsync(
+            pg.DataSource,
+            $$"""
+            CREATE EXTENSION IF NOT EXISTS citext;
+            DROP TABLE IF EXISTS wallaby_text_keys;
+            DROP TYPE IF EXISTS wallaby_mood;
+            CREATE TYPE wallaby_mood AS ENUM ('sad', 'ok', 'happy', 'a "b\c');
+            CREATE TABLE wallaby_text_keys (k {{type}}, n int, id int, PRIMARY KEY (k, n));
+            CREATE UNIQUE INDEX ON wallaby_text_keys (k) WHERE n = 1;
+            INSERT INTO wallaby_text_keys (k, n, id)
+            SELECT v::{{type}}, n, (i * 10 + n)::int
+            FROM unnest(ARRAY[{{values}}]) WITH ORDINALITY AS t(v, i), generate_series(1, 2) n;
+            """,
+            CancellationToken.None);
+
+        // Created after the types, so the type catalog it loads includes them.
+        await using var dataSource = NpgsqlDataSource.Create(
+            pg.ConnectionString + ";Max Auto Prepare=20;Auto Prepare Min Usages=1");
+        var k = new CapturedColumn { PropertyName = "K", ColumnName = "k", ClrType = typeof(string) };
+        var n = new CapturedColumn { PropertyName = "N", ColumnName = "n", ClrType = typeof(int) };
+        var id = new CapturedColumn { PropertyName = "Id", ColumnName = "id", ClrType = typeof(int) };
+        CapturedTable Keyed(params CapturedColumn[] key) => new()
+        {
+            EntityClrType = typeof(object), Schema = "public", TableName = "wallaby_text_keys",
+            Columns = [k, n, id], PrimaryKey = key,
+        };
+
+        var keys = new List<object?[]>();
+        await using (var cmd = dataSource.CreateCommand("SELECT k, n FROM wallaby_text_keys"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                keys.Add([reader.GetValue(0), reader.GetInt32(1)]);
+            }
+        }
+        var all = new[] { 11, 12, 21, 22, 31, 32, 41, 42 };
+        var firstOfEach = KeysetFilter.ForLookup(["n"], [[1]]);
+
+        (await ReadAllIdsAsync(Keyed(k, n), [null], 1, dataSource)).ShouldBe(all, ignoreOrder: true);
+        (await ReadAllIdsAsync(Keyed(k), firstOfEach, 1, dataSource)).ShouldBe([11, 21, 31, 41], ignoreOrder: true);
+        (await ReadAllIdsAsync(
+            Keyed(k, n), KeysetFilter.ForLookup(["k"], [.. keys.Select(x => new[] { x[0] })]), 3, dataSource))
+            .ShouldBe(all, ignoreOrder: true);
+        (await ReadAllIdsAsync(Keyed(k, n), KeysetFilter.ForLookup(["k", "n"], keys), 3, dataSource))
+            .ShouldBe(all, ignoreOrder: true);
     }
 }

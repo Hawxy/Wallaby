@@ -35,41 +35,36 @@ internal sealed class FanoutQueueWorker(
     {
         await using var signal = store.Subscribe();
         var backoff = new RetryBackoff(BaseErrorRetryDelay);
-        while (!ct.IsCancellationRequested)
-        {
-            try
+        await RetryLoop.RunAsync(
+            async token =>
             {
-                var drained = await DrainOnceAsync(ct);
+                var drained = await DrainOnceAsync(token);
                 backoff.Reset();
                 if (status is not null)
                 {
                     // The failure counter mirrors the worst pending job's persisted attempts, so a clean
                     // pass can't mask a failing job that is merely backed off right now.
-                    status.SetFanoutStreak(await store.MaxAttemptsAsync(ct));
+                    status.SetFanoutStreak(await store.MaxAttemptsAsync(token));
                 }
                 if (_instr.FanoutQueueDepthEnabled)
                 {
                     // Sampled once per pass into a cached field, so the metric exporter never touches the DB.
-                    _instr.RecordFanoutQueueDepth(await store.CountDueAsync(ct));
+                    _instr.RecordFanoutQueueDepth(await store.CountDueAsync(token));
                 }
                 if (drained == 0)
                 {
                     // Idle: wake the moment a job is enqueued (NOTIFY), or after the fallback interval elapses.
-                    await signal.WaitAsync(pollInterval, ct);
+                    await signal.WaitAsync(pollInterval, token);
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
+                return LoopStep.Continue;
+            },
+            ex =>
             {
                 logger.WorkerPassFailed(ex);
                 status?.RecordFanoutPassFailure($"{ex.GetType().Name}: {ex.Message}");
-                try { await Task.Delay(backoff.Next(), ct); }
-                catch (OperationCanceledException) { break; }
-            }
-        }
+                return backoff.Next();
+            },
+            ct);
     }
 
     /// <summary>Process every currently-due job exactly once; returns how many actually ran (deferred and failed jobs don't count).</summary>
@@ -87,22 +82,38 @@ internal sealed class FanoutQueueWorker(
 
             // A job re-armed (or deferred) during this pass would otherwise spin the loop; stop once it
             // has been seen and let the next pass pick it up.
-            if (!processed.Add($"{job.TableQualified}|{job.LookupHash}"))
+            var key = $"{job.TableQualified}|{job.LookupHash}";
+            if (!processed.Add(key))
             {
                 break;
             }
 
-            if (await RunJobAsync(job, ct))
+            switch (await RunJobAsync(job, ct))
             {
-                count++;
+                case JobOutcome.Ran:
+                    count++;
+                    break;
+                case JobOutcome.ClaimLost:
+                    // Re-armed between the read and the claim: read it again for the newest trigger.
+                    processed.Remove(key);
+                    break;
             }
         }
         return count;
     }
 
-    // Returns true if the job actually ran; false if it was deferred or failed (so callers don't treat
-    // either as progress and hot-loop on it).
-    private async Task<bool> RunJobAsync(FanoutJobRow job, CancellationToken ct)
+    private enum JobOutcome
+    {
+        Ran,
+
+        /// <summary>Deferred, dropped or failed; not progress, so callers don't hot-loop on it.</summary>
+        DidNotRun,
+
+        /// <summary>The job changed after it was read, so nothing was done with it.</summary>
+        ClaimLost,
+    }
+
+    private async Task<JobOutcome> RunJobAsync(FanoutJobRow job, CancellationToken ct)
     {
         try
         {
@@ -120,11 +131,11 @@ internal sealed class FanoutQueueWorker(
             logger.FanoutJobFailed(job.TableQualified, job.Attempts + 1, ex);
             status?.RecordFanoutJobFailure(error, job.Attempts + 1);
             await store.FailAsync(job.TableQualified, job.LookupHash, error, ct);
-            return false;
+            return JobOutcome.DidNotRun;
         }
     }
 
-    private async Task<bool> RunJobCoreAsync(FanoutJobRow job, CancellationToken ct)
+    private async Task<JobOutcome> RunJobCoreAsync(FanoutJobRow job, CancellationToken ct)
     {
         if (!_tablesByName.TryGetValue(job.TableQualified, out var lookup) ||
             !TryResolveColumnTypes(lookup.ColumnTypesByName, job.LookupColumns, out var columnTypes))
@@ -136,7 +147,7 @@ internal sealed class FanoutQueueWorker(
                 logger.UnknownFanoutTable(job.TableQualified);
             }
             await store.DeferAsync(job.TableQualified, job.LookupHash, pollInterval, ct);
-            return false;
+            return JobOutcome.DidNotRun;
         }
 
         IReadOnlyList<object?[]> values;
@@ -149,9 +160,12 @@ internal sealed class FanoutQueueWorker(
             // The job's scope is unreadable and a retry replays the same bytes, so drop it loudly instead.
             // Complete only deletes an InProgress row, so a trigger that re-arms it concurrently survives.
             logger.FanoutValuesRejected(job.TableQualified, ex);
-            await store.MarkInProgressAsync(job.TableQualified, job.LookupHash, null, ct);
+            if (!await store.MarkInProgressAsync(job, null, ct))
+            {
+                return JobOutcome.ClaimLost;
+            }
             await store.CompleteAsync(job.TableQualified, job.LookupHash, ct);
-            return false;
+            return JobOutcome.DidNotRun;
         }
         var spec = new ScopedFanoutSpec(lookup.Table, job.LookupColumns, values);
 
@@ -170,7 +184,10 @@ internal sealed class FanoutQueueWorker(
         }
         var startRows = fresh ? 0 : job.RowsCopied;
 
-        await store.MarkInProgressAsync(job.TableQualified, job.LookupHash, fresh ? null : job.CursorJson, ct);
+        if (!await store.MarkInProgressAsync(job, fresh ? null : job.CursorJson, ct))
+        {
+            return JobOutcome.ClaimLost;
+        }
 
         // The trigger's persisted trace context (when it was traced) links the scoped backfill's span
         // back to the transaction that enqueued the job. Unparseable values just skip the link.
@@ -188,7 +205,7 @@ internal sealed class FanoutQueueWorker(
             trigger, ct);
 
         await store.CompleteAsync(job.TableQualified, job.LookupHash, ct);
-        return true;
+        return JobOutcome.Ran;
     }
 
     private static bool TryResolveColumnTypes(
@@ -212,9 +229,9 @@ internal sealed class FanoutQueueWorker(
     {
         public static TableLookup For(CapturedTable table) => new(
             table,
-            table.Columns.ToDictionary(c => c.ColumnName, c => c.ClrType, StringComparer.Ordinal),
+            table.Columns.ToDictionary(c => c.ColumnName, c => c.ProviderClrType, StringComparer.Ordinal),
             [.. table.PrimaryKey.Select(c => c.ColumnName)],
-            [.. table.PrimaryKey.Select(c => c.ClrType)]);
+            [.. table.PrimaryKey.Select(c => c.ProviderClrType)]);
     }
 }
 

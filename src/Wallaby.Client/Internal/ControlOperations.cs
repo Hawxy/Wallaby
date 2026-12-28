@@ -15,7 +15,14 @@ internal sealed record ControlRow(
     bool PublicationsWidened = false,
     DateTimeOffset? WidenedAt = null,
     string? WidenedBy = null,
-    bool PurgeOnResume = false);
+    bool PurgeOnResume = false)
+{
+    /// <summary>
+    /// No suspension is requested or in force. An absent row also means running, so test for a suspension
+    /// with <c>row is { IsRunning: false }</c>.
+    /// </summary>
+    public bool IsRunning => State == ControlContract.StateRunning;
+}
 
 /// <summary>A <c>wallaby.slot_registry</c> entry joined against the server's live slot catalog.</summary>
 internal sealed record ManagedSlotRow(
@@ -279,7 +286,8 @@ internal static class ControlOperations
                               AND (pr.prattrs IS NOT NULL OR pr.prqual IS NOT NULL)) AS publication_narrowed,
                     to_jsonb(s) ->> 'invalidation_reason' AS invalidation_reason
              FROM wallaby.slot_registry r
-             LEFT JOIN pg_replication_slots s USING (slot_name)
+             -- Slot names are server-wide: one held by another database is not this installation's slot.
+             LEFT JOIN pg_replication_slots s ON s.slot_name = r.slot_name AND s.database = current_database()
              ORDER BY r.slot_name
              """);
         try
@@ -440,7 +448,7 @@ internal static class ControlOperations
         {
             ct.ThrowIfCancellationRequested();
             var row = await ReadAsync(dataSource, ct);
-            if (row is null || row.State == ControlContract.StateRunning)
+            if (row is null or { IsRunning: true })
             {
                 return false;
             }
